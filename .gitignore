@@ -1,0 +1,6 @@
+node_modules
+dist
+blender/previews
+*.blend1
+.wrangler
+.dev.vars
