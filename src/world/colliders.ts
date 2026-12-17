@@ -24,6 +24,8 @@ interface Col {
   maxz: number;
   stamp: number;
   solidForPeds: boolean;
+  /** false: ignored by push-out and rays (an open door leaf) */
+  on: boolean;
 }
 
 const CS = 16;
@@ -54,8 +56,8 @@ function insert(c: Col) {
     }
 }
 
-/** Convex polygon prism. */
-export function addPoly(poly: P2[], y0: number, y1: number, mat: Mat = Mat.Stone, solidForPeds = true) {
+/** Convex polygon prism. Returns its id (for setColliderOn). */
+export function addPoly(poly: P2[], y0: number, y1: number, mat: Mat = Mat.Stone, solidForPeds = true): number {
   // ensure positive signed area in (x,z) so that edge normals (dz, -dx) point outward
   let area = 0;
   for (let i = 0; i < poly.length; i++) {
@@ -80,7 +82,9 @@ export function addPoly(poly: P2[], y0: number, y1: number, mat: Mat = Mat.Stone
     cx += x;
     cz += z;
   }
-  insert({ poly: true, pts, cx: cx / p.length, cz: cz / p.length, r: 0, y0, y1, mat, minx, maxx, minz, maxz, stamp: 0, solidForPeds });
+  const id = cols.length;
+  insert({ poly: true, pts, cx: cx / p.length, cz: cz / p.length, r: 0, y0, y1, mat, minx, maxx, minz, maxz, stamp: 0, solidForPeds, on: true });
+  return id;
 }
 
 /** Oriented box (center, half extents, rotation around Y: local x axis = (cos r, -sin r)). */
@@ -113,10 +117,16 @@ export function addWall(ax: number, az: number, bx: number, bz: number, th: numb
 }
 
 export function addCircle(x: number, z: number, r: number, y0: number, y1: number, mat: Mat = Mat.Wood, solidForPeds = true) {
-  insert({ poly: false, pts: [], cx: x, cz: z, r, y0, y1, mat, minx: x - r, maxx: x + r, minz: z - r, maxz: z + r, stamp: 0, solidForPeds });
+  insert({ poly: false, pts: [], cx: x, cz: z, r, y0, y1, mat, minx: x - r, maxx: x + r, minz: z - r, maxz: z + r, stamp: 0, solidForPeds, on: true });
 }
 
 export const colliderCount = () => cols.length;
+
+/** Enables / disables a collider (doors): a disabled one blocks neither bodies nor rays. */
+export function setColliderOn(id: number, on: boolean) {
+  const c = cols[id];
+  if (c) c.on = on;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Circle push-out
@@ -148,7 +158,7 @@ export function pushCircle(p: { x: number; z: number }, r: number, y: number, he
         const c = cols[id];
         if (c.stamp === stamp) continue;
         c.stamp = stamp;
-        if (ped && !c.solidForPeds) continue;
+        if (!c.on || (ped && !c.solidForPeds)) continue;
         if (y + height < c.y0 || y > c.y1 - 0.05) continue;
         if (p.x + r < c.minx || p.x - r > c.maxx || p.z + r < c.minz || p.z - r > c.maxz) continue;
         if (!c.poly) {
@@ -379,7 +389,7 @@ export function raycast(ox: number, oy: number, oz: number, dx: number, dy: numb
           const c = cols[id];
           if (c.stamp === stamp) continue;
           c.stamp = stamp;
-          if (rayCol(c, ox, oy, oz, dx, dy, dz, bestT, tmpHit) && tmpHit.t < bestT) {
+          if (c.on && rayCol(c, ox, oy, oz, dx, dy, dz, bestT, tmpHit) && tmpHit.t < bestT) {
             bestT = tmpHit.t;
             best.t = tmpHit.t;
             best.nx = tmpHit.nx;

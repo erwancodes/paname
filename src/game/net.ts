@@ -7,7 +7,7 @@ import type { Game } from './game';
 import { Human, randomLook, type WeaponKind } from './humans';
 import { rayHuman } from './peds';
 import type { CarKind, Vehicle } from './vehicles';
-import { WEAPONS } from './weapons';
+import { WEAPONS, isThrowable, muzzleSize } from './weapons';
 import { Rng, clamp, rand } from '../util';
 
 const SEND_MS = 100; // 10 Hz while something changes
@@ -261,6 +261,9 @@ export class Net {
       case 'r':
         this.onRocket(m);
         break;
+      case 'g':
+        this.onThrow(m);
+        break;
       case 'wd':
         if (m.to === this.myId) g.sync.onWd(m);
         break;
@@ -470,7 +473,7 @@ export class Net {
     const [ex, ey, ez] = m.e as V3;
     const pos = { x: ox, y: oy, z: oz };
     if (def.sound) g.audio.gunshot(def.sound, pos, false);
-    g.fx.muzzle(ox, oy, oz, m.w === 3 ? 1.5 : m.w === 2 ? 0.85 : 1);
+    g.fx.muzzle(ox, oy, oz, muzzleSize(m.w | 0));
     g.fx.tracer(ox, oy, oz, ex, ey, ez, 1);
     if (m.w === 3)
       for (let i = 0; i < 2; i++) g.fx.tracer(ox, oy, oz, ex + rand(-1, 1), ey + rand(-0.6, 0.6), ez + rand(-1, 1), 1);
@@ -482,7 +485,7 @@ export class Net {
     else if (m.k === 2) g.fx.blood_(ex, ey, ez, dx, dy, dz, 0.6);
     else if (m.k === 3) g.fx.sparks(ex, ey, ez, -dx, -dy, -dz, 5);
     else if (m.k === 4) g.fx.water(ex, ey, ez, 5);
-    g.noise(ox, oz, 45, false);
+    g.noise(ox, oz, m.w === 7 ? 60 : 45, false);
     const r = this.remotes.get(m.i);
     if (r) r.h.recoil = 1;
   }
@@ -497,6 +500,26 @@ export class Net {
     g.audio.gunshot('rocket', { x, y, z }, false);
     g.fx.muzzle(x, y, z, 1.2);
     g.noise(x, z, 60, false);
+  }
+
+  /** Another player's melee swing (k 0/5) or a grenade / Molotov (k 8/9) thrown by them or one of their NPCs (n). */
+  private onThrow(m: any) {
+    const g = this.g;
+    const k = m.k | 0;
+    const r = this.remotes.get(m.i);
+    if (k === 0 || k === 5) {
+      if (!r || r.inCar) return;
+      r.h.punch = 1;
+      if (k === 5) g.audio.batSwing({ x: r.h.x, y: r.h.y + 1.3, z: r.h.z });
+      return;
+    }
+    if (!isThrowable(k) || !Array.isArray(m.o) || !Array.isArray(m.v)) return;
+    const [x, y, z] = (m.o as V3).map((n) => Number(n) || 0);
+    const [vx, vy, vz] = (m.v as V3).map((n) => clamp(Number(n) || 0, -40, 40));
+    // their NPCs' throws (n) are not blamed on anyone (like npc hits)
+    g.weapons.throwProjectile(k, x, y, z, vx, vy, vz, false, m.n ? -1 : m.i);
+    if (r && !m.n) r.h.punch = 1;
+    g.audio.throwWhoosh({ x, y, z });
   }
 
   private onHit(m: any) {
@@ -649,8 +672,8 @@ export class Net {
     if (r.inCar && r.car === v && Math.random() < (high ? 0.5 : 0.18)) this.hitPlayer(r, dmg * 0.5, false, fromX, fromZ);
   }
 
-  /** Fists vs remote players in front of the attacker. */
-  punch(att: Human) {
+  /** Fists (or the bat: bigger dmg / reach) vs remote players in front of the attacker. */
+  punch(att: Human, dmg = WEAPONS[0].dmg + rand(0, 8), reach = 1.9) {
     const fx = Math.sin(att.yaw),
       fz = Math.cos(att.yaw);
     for (const r of this.remotes.values()) {
@@ -659,10 +682,12 @@ export class Net {
       const dx = h.x - att.x,
         dz = h.z - att.z;
       const d = Math.hypot(dx, dz);
-      if (d > 1.9 || d < 0.01 || Math.abs(h.y - att.y) > 1.2) continue;
-      if ((dx * fx + dz * fz) / d < 0.45) continue;
-      this.g.audio.punch({ x: h.x, y: h.y + 1.45, z: h.z });
-      this.hitPlayer(r, WEAPONS[0].dmg + rand(0, 8), false, att.x, att.z);
+      if (d > reach || d < 0.01 || Math.abs(h.y - att.y) > 1.2) continue;
+      if ((dx * fx + dz * fz) / d < (reach > 2 ? 0.35 : 0.45)) continue;
+      const P = { x: h.x, y: h.y + 1.45, z: h.z };
+      if (reach > 2) this.g.audio.batHit(P);
+      else this.g.audio.punch(P);
+      this.hitPlayer(r, dmg, false, att.x, att.z);
       return true;
     }
     return false;
@@ -675,6 +700,23 @@ export class Net {
 
   rocket(m: THREE.Vector3, d: THREE.Vector3) {
     this.send({ t: 'r', o: [r2(m.x), r2(m.y), r2(m.z)], d: [r3(d.x), r3(d.y), r3(d.z)] });
+  }
+
+  /** A grenade / Molotov leaves our hand (npc: thrown by a ped we simulate, so nobody blames us). */
+  throwable(k: 8 | 9, o: THREE.Vector3, v: THREE.Vector3, npc = false) {
+    this.send({ t: 'g', k, o: [r2(o.x), r2(o.y), r2(o.z)], v: [r2(v.x), r2(v.y), r2(v.z)], n: npc ? 1 : 0 });
+  }
+
+  /** Our melee swing (fists / bat), for the animation and whoosh on the other screens. */
+  swing(k: 0 | 5) {
+    this.send({ t: 'g', k });
+  }
+
+  /** Fire damage to a car another player drives. */
+  carBurn(v: Vehicle, dmg: number) {
+    const r = this.remotes.get(v.owner);
+    if (!r) return;
+    this.send({ t: 'vd', to: r.id, dmg: Math.round(dmg) });
   }
 
   chat(text: string) {

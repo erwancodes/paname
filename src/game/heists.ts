@@ -54,11 +54,16 @@ interface PlaceState {
   vaultTo: number;
 }
 
+// keys 1-9 then 0, so at most 10 entries (the bat is found on the street, not sold)
 const GUN_ITEMS: { name: string; price: number; w: number }[] = [
   { name: 'Pistolet', price: 500, w: 1 },
   { name: 'Uzi', price: 1500, w: 2 },
   { name: 'Fusil à pompe', price: 2000, w: 3 },
   { name: 'Lance-roquettes', price: 8000, w: 4 },
+  { name: 'Fusil d’assaut', price: 4000, w: 6 },
+  { name: 'Fusil de précision', price: 6000, w: 7 },
+  { name: 'Grenades ×3', price: 1500, w: 8 },
+  { name: 'Cocktails Molotov ×3', price: 1000, w: 9 },
   { name: 'Armure', price: 400, w: 0 },
   { name: 'Munitions', price: 200, w: -1 },
 ];
@@ -163,7 +168,7 @@ export class Heists {
       const armor = num(s.armor, 0, 100);
       if (armor !== null) pl.armor = armor;
       if (Array.isArray(s.owned) && Array.isArray(s.ammo) && Array.isArray(s.clip)) {
-        for (let k = 1; k < 5; k++) {
+        for (let k = 1; k < WEAPONS.length; k++) {
           const own = !!s.owned[k];
           pl.owned[k] = own;
           pl.ammo[k] = own ? Math.round(num(s.ammo[k], 0, WEAPONS[k].maxAmmo) ?? 0) : 0;
@@ -172,7 +177,7 @@ export class Heists {
         pl.owned[0] = true;
         if (!pl.owned[pl.weapon]) {
           let w = 0;
-          for (let k = 1; k < 5; k++) if (pl.owned[k]) w = w || k;
+          for (let k = 1; k < WEAPONS.length; k++) if (pl.owned[k]) w = w || k;
           pl.weapon = w as WeaponKind;
         }
       }
@@ -533,16 +538,17 @@ export class Heists {
       g.hud.note('Gilet pare-balles', 2500);
     } else {
       const w = (it.w < 0 ? pl.weapon : it.w) as WeaponKind;
-      if (w <= 0) {
-        g.hud.note('Prenez une arme en main d’abord (molette).', 2500);
+      // generic ammo is for guns only: grenades / Molotovs are bought by three, the bat needs none
+      if (w <= 0 || (it.w < 0 && (w === 5 || w >= 8))) {
+        g.hud.note('Prenez une arme à feu en main d’abord (molette).', 2500);
         return;
       }
       const def = WEAPONS[w];
       if (pl.owned[w] && pl.ammo[w] >= def.maxAmmo) {
-        g.hud.note('Munitions au maximum.', 2500);
+        g.hud.note(w >= 8 ? 'Vous en portez déjà le maximum.' : 'Munitions au maximum.', 2500);
         return;
       }
-      const amt = w === 4 ? (it.w < 0 ? 3 : 4) : def.clip * (it.w < 0 ? 3 : 4);
+      const amt = w >= 8 ? 3 : w === 4 ? (it.w < 0 ? 3 : 4) : def.clip * (it.w < 0 ? 3 : 4);
       const first = !pl.owned[w];
       pl.give(w, amt);
       g.hud.note(first ? `${def.name} acheté` : `Munitions : ${def.name}`, 2500);
@@ -556,10 +562,11 @@ export class Heists {
     let h = '<h3>ARMURERIE</h3>';
     GUN_ITEMS.forEach((it, k) => {
       let note = '';
-      if (it.w > 0 && pl.owned[it.w]) note = 'possédé : + munitions';
-      else if (it.w < 0) note = pl.weapon > 0 ? WEAPONS[pl.weapon].name : 'aucune arme en main';
+      if (it.w >= 8) note = pl.owned[it.w] ? `en poche : ${pl.clip[it.w] + pl.ammo[it.w]}` : '';
+      else if (it.w > 0 && pl.owned[it.w]) note = 'possédé : + munitions';
+      else if (it.w < 0) note = pl.weapon > 0 && pl.weapon !== 5 && pl.weapon < 8 ? WEAPONS[pl.weapon].name : 'aucune arme à feu en main';
       else if (it.w === 0) note = `${Math.round(pl.armor)} / 100`;
-      h += `<div class="r${pl.money < it.price ? ' no' : ''}"><b>${k + 1}</b><span>${it.name}<small>${note}</small></span><em>€${fmtMoney(it.price)}</em></div>`;
+      h += `<div class="r${pl.money < it.price ? ' no' : ''}"><b>${k === 9 ? 0 : k + 1}</b><span>${it.name}<small>${note}</small></span><em>€${fmtMoney(it.price)}</em></div>`;
     });
     h += `<div class="f"><span>E : fermer</span><span>Argent : <i>€${fmtMoney(pl.money)}</i></span></div>`;
     return h;
@@ -694,7 +701,10 @@ export class Heists {
             this.closeMenu();
           } else {
             menuAt = s;
-            for (let k = 0; k < GUN_ITEMS.length; k++) if (inp.hit('Digit' + (k + 1)) || inp.hit('Numpad' + (k + 1))) this.buy(k);
+            for (let k = 0; k < GUN_ITEMS.length; k++) {
+              const key = k === 9 ? '0' : String(k + 1);
+              if (inp.hit('Digit' + key) || inp.hit('Numpad' + key)) this.buy(k);
+            }
           }
         } else if (open && this.near(a, s)) {
           prompt = '<b>E</b>armurerie';

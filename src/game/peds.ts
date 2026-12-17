@@ -2,7 +2,8 @@
 import * as THREE from 'three';
 import { CELLS, gridCell, cellAt, groundY, type Cell } from '../world/layout';
 import { pushCircle, lineClear, raycast } from '../world/colliders';
-import { Human, HumanRenderer, randomLook, copLook, type WeaponKind } from './humans';
+import { Human, HumanRenderer, randomLook, copLook, outfitLook, OUTFIT, type WeaponKind } from './humans';
+import { placeAt, type Place } from '../world/places';
 import { Rng, clamp, rand, wrapAngle, dampAngle, rayCapsule, raySphere } from '../util';
 import type { Game } from './game';
 import type { Vehicle } from './vehicles';
@@ -60,6 +61,12 @@ export class Ped {
   place = -1;
   /** clerk: carries a gun (gun shop, bank guard): fights back instead of cowering */
   armed = false;
+  /** uniform / child (humans.ts OUTFIT), synced so friends see the same person */
+  outfit = 0;
+  /** external brain (emergency crews, partner, family...): runs instead of the built-in AI */
+  brain: ((p: Ped, dt: number) => void) | null = null;
+  /** never despawned by distance: the module that spawned it removes it */
+  keep = false;
   constructor(
     public h: Human,
     public role: Role,
@@ -106,9 +113,199 @@ export function nearestCell(x: number, z: number) {
   return best;
 }
 
-const GANG_SHIRTS = [0x111111, 0x1b1f2a, 0xe8e8e8, 0x2b3d1f];
+// ---- foot navigation: A* over the sidewalk corners (the graph civilians walk), budgeted per frame
+/** corner k (0 NW, 1 NE, 2 SE, 3 SW) lies on these sides: n 1, s 2, w 4, e 8 */
+const SIDES_OF = [1 | 4, 1 | 8, 2 | 8, 2 | 4];
+const NAV_EXPAND = 2500;
+const TMP2 = { x: 0, z: 0 };
+let nG = new Float32Array(0),
+  nVia = new Int32Array(0),
+  nSeen = new Uint32Array(0),
+  nDone = new Uint32Array(0),
+  nStamp = 0;
+let qN = new Int32Array(256),
+  qF = new Float32Array(256),
+  qLen = 0;
+
+function qPush(n: number, f: number) {
+  if (qLen >= qN.length) {
+    const a = new Int32Array(qN.length * 2),
+      b = new Float32Array(qN.length * 2);
+    a.set(qN);
+    b.set(qF);
+    qN = a;
+    qF = b;
+  }
+  let i = qLen++;
+  while (i > 0) {
+    const up = (i - 1) >> 1;
+    if (qF[up] <= f) break;
+    qN[i] = qN[up];
+    qF[i] = qF[up];
+    i = up;
+  }
+  qN[i] = n;
+  qF[i] = f;
+}
+function qPop() {
+  const top = qN[0];
+  const n = qN[--qLen],
+    f = qF[qLen];
+  let i = 0;
+  for (;;) {
+    let c = 2 * i + 1;
+    if (c >= qLen) break;
+    if (c + 1 < qLen && qF[c + 1] < qF[c]) c++;
+    if (qF[c] >= f) break;
+    qN[i] = qN[c];
+    qF[i] = qF[c];
+    i = c;
+  }
+  qN[i] = n;
+  qF[i] = f;
+  return top;
+}
+
+/** Sides of cell c reachable in a straight line from x,z (all of them across a square or garden). */
+function sideMask(c: Cell, x: number, z: number) {
+  if (c.kind === 'square' || c.kind === 'garden') return 15;
+  let m = 0;
+  if (x < c.x0) m |= 4;
+  else if (x > c.x1) m |= 8;
+  if (z < c.z0) m |= 1;
+  else if (z > c.z1) m |= 2;
+  if (m) return m;
+  const w = x - c.x0,
+    e = c.x1 - x,
+    n = z - c.z0,
+    s = c.z1 - z;
+  const lo = Math.min(w, e, n, s) + 4;
+  return (n < lo ? 1 : 0) | (s < lo ? 2 : 0) | (w < lo ? 4 : 0) | (e < lo ? 8 : 0);
+}
+
+function navCell(c: Cell | null): c is Cell {
+  return walkable(c) && CELLS[c.id] === c;
+}
+
+function relax(c: Cell, k: number, from: number, fx: number, fz: number, extra: number, bx: number, bz: number) {
+  const n = c.id * 4 + k;
+  if (nDone[n] === nStamp) return;
+  cornerOf(c, k, TMP2);
+  const g = nG[from] + Math.hypot(TMP2.x - fx, TMP2.z - fz) + extra;
+  if (nSeen[n] === nStamp && nG[n] <= g) return;
+  nSeen[n] = nStamp;
+  nG[n] = g;
+  nVia[n] = from;
+  qPush(n, g + Math.hypot(TMP2.x - bx, TMP2.z - bz));
+}
+
+/**
+ * Sidewalk route from a to b as corner ids (cell.id * 4 + corner) in `out`.
+ * Returns false when there is none; true with an empty `out` when b is straight ahead along a shared side.
+ */
+function cornerRoute(ax: number, az: number, bx: number, bz: number, out: number[]) {
+  out.length = 0;
+  const a = nearestCell(ax, az),
+    b = nearestCell(bx, bz);
+  if (!navCell(a) || !navCell(b)) return false;
+  const am = sideMask(a, ax, az),
+    bm = sideMask(b, bx, bz);
+  if (a === b && am & bm) return true;
+  const N = CELLS.length * 4;
+  if (nG.length < N) {
+    nG = new Float32Array(N);
+    nVia = new Int32Array(N);
+    nSeen = new Uint32Array(N);
+    nDone = new Uint32Array(N);
+    nStamp = 0;
+  }
+  nStamp++;
+  qLen = 0;
+  for (let k = 0; k < 4; k++) {
+    if (!(SIDES_OF[k] & am)) continue;
+    cornerOf(a, k, TMP2);
+    const n = a.id * 4 + k,
+      g = Math.hypot(TMP2.x - ax, TMP2.z - az);
+    nSeen[n] = nStamp;
+    nG[n] = g;
+    nVia[n] = -1;
+    qPush(n, g + Math.hypot(TMP2.x - bx, TMP2.z - bz));
+  }
+  let best = -1,
+    bestF = Infinity,
+    it = 0;
+  while (qLen && it++ < NAV_EXPAND) {
+    const n = qPop();
+    if (nDone[n] === nStamp) continue;
+    nDone[n] = nStamp;
+    const c = CELLS[n >> 2],
+      k = n & 3;
+    cornerOf(c, k, TMP2);
+    const cx = TMP2.x,
+      cz = TMP2.z;
+    const h = Math.hypot(cx - bx, cz - bz);
+    if (nG[n] + h >= bestF) break;
+    if (c === b && SIDES_OF[k] & bm) {
+      best = n;
+      bestF = nG[n] + h;
+    }
+    relax(c, (k + 1) & 3, n, cx, cz, 0, bx, bz);
+    relax(c, (k + 3) & 3, n, cx, cz, 0, bx, bz);
+    // cross the street to the facing corner of a neighbouring block
+    const sx = k === 1 || k === 2 ? 1 : -1,
+      sz = k >= 2 ? 1 : -1;
+    let m = gridCell(c.i + sx, c.j);
+    if (navCell(m)) relax(m, cornerIdx(-sx, sz), n, cx, cz, 3, bx, bz);
+    m = gridCell(c.i, c.j + sz);
+    if (navCell(m)) relax(m, cornerIdx(sx, -sz), n, cx, cz, 3, bx, bz);
+  }
+  if (best < 0) return false;
+  for (let n = best; n >= 0; n = nVia[n]) out.push(n);
+  out.reverse();
+  return true;
+}
+
+/** Per-ped navigation and combat memory (cops, gangs, clerks). */
+interface Nav {
+  path: number[];
+  pi: number;
+  ok: boolean;
+  planT: number;
+  gx: number;
+  gz: number;
+  dirT: number;
+  direct: boolean;
+  /** stuck sampling and the side-step that gets us out */
+  sx: number;
+  sz: number;
+  sampT: number;
+  stuck: number;
+  sideT: number;
+  side: number;
+  /** ignore "straight line is clear" for a while (it lied: we got stuck) */
+  forceT: number;
+  lastT: number;
+  placeT: number;
+  mine: Place | null;
+  theirs: Place | null;
+  // combat
+  losT: number;
+  los: boolean;
+  seenT: number;
+  strafeT: number;
+  strafe: number;
+  burst: number;
+  // search around the last known position
+  lkx: number;
+  lkz: number;
+  searchT: number;
+  srx: number;
+  srz: number;
+}
+
+const GANG_SHIRTS =[0x111111, 0x1b1f2a, 0xe8e8e8, 0x2b3d1f];
 /** Deterministic look from a seed, so every client draws the same person. */
-export function pedLook(role: Role, seed: number) {
+export function pedLook(role: Role, seed: number, outfit = 0) {
   const r = new Rng(seed);
   const look = role === 'cop' ? copLook(r) : randomLook(r);
   if (role === 'gang') {
@@ -116,7 +313,7 @@ export function pedLook(role: Role, seed: number) {
     look.shirt.setHex(r.pick(GANG_SHIRTS)).convertSRGBToLinear();
     look.longSleeve = true;
   }
-  return look;
+  return outfit ? outfitLook(look, outfit) : look;
 }
 const FOE = { x: 0, y: 0, z: 0 };
 
@@ -129,10 +326,13 @@ export interface PedHit {
 export class Peds {
   list: Ped[] = [];
   renderer: HumanRenderer;
-  target = 64;
+  target = 70;
   private spawnT = 0;
   private screamT = 0;
   private time = 0;
+  private navs = new WeakMap<Ped, Nav>();
+  private navStamp = -1;
+  private navLeft = 0;
   /** last loud noise (gunshot, explosion) heard: heists.ts watches it for shots fired in a shop */
   lastNoise = { x: 0, z: 0, n: 0 };
   /** heists.ts: a clerk was hurt or killed (byPlayer = by the local player) */
@@ -156,7 +356,7 @@ export class Peds {
     h.z = z;
     h.y = groundY(x, z);
     h.yaw = yaw;
-    h.weapon = Math.max(0, Math.min(4, weapon)) as WeaponKind;
+    h.weapon = Math.max(0, Math.min(9, weapon)) as WeaponKind;
     const p = new Ped(h, 'civ');
     p.seed = seed;
     p.nk = -1;
@@ -204,8 +404,8 @@ export class Peds {
   }
 
   // ------------------------------------------------------------------ spawning
-  spawn(role: Role, x: number, z: number, seed = 1 + Math.floor(Math.random() * 2147483000)) {
-    const h = new Human(pedLook(role, seed));
+  spawn(role: Role, x: number, z: number, seed = 1 + Math.floor(Math.random() * 2147483000), outfit = 0) {
+    const h = new Human(pedLook(role, seed, outfit));
     if (!this.renderer.add(h)) return null;
     h.x = x;
     h.z = z;
@@ -213,6 +413,7 @@ export class Peds {
     h.yaw = rand(-Math.PI, Math.PI);
     const p = new Ped(h, role);
     p.seed = seed;
+    p.outfit = outfit;
     p.cash = role === 'civ' ? Math.round(rand(5, 60)) : role === 'gang' ? Math.round(rand(40, 150)) : Math.round(rand(10, 40));
     p.lastX = x;
     p.lastZ = z;
@@ -221,8 +422,10 @@ export class Peds {
       p.accuracy = 0.35;
     }
     if (role === 'cop') {
-      p.hp = 120;
-      p.accuracy = 0.28 + 0.07 * this.g.police.stars;
+      const swat = outfit === OUTFIT.swat;
+      p.hp = swat ? 160 : 120;
+      p.accuracy = (swat ? 0.5 : 0.2) + 0.06 * this.g.police.stars;
+      if (swat) h.weapon = 6;
     }
     this.list.push(p);
     this.assignWalk(p);
@@ -373,7 +576,7 @@ export class Peds {
     p.pooled = false;
     if (Math.random() < 0.7) this.scream(h, 'death', true);
     if (p.cash > 0) g.pickups.cash(x + rand(-0.6, 0.6), z + rand(-0.6, 0.6), p.cash);
-    if (p.role === 'cop') g.pickups.weaponDrop(x + rand(-1, 1), z + rand(-1, 1), g.police.stars >= 4 ? 3 : 1);
+    if (p.role === 'cop') g.pickups.weaponDrop(x + rand(-1, 1), z + rand(-1, 1), p.outfit === OUTFIT.swat ? 6 : g.police.stars >= 4 ? 3 : 1);
     else if (p.role === 'gang') g.pickups.weaponDrop(x + rand(-1, 1), z + rand(-1, 1), Math.random() < 0.3 ? 2 : 1);
     else if (p.armed && h.weapon > 0) g.pickups.weaponDrop(x + rand(-0.5, 0.5), z + rand(-0.5, 0.5), h.weapon);
     p.cash = 0;
@@ -470,7 +673,7 @@ export class Peds {
       // count everyone around us, ours or another client's
       for (const p of this.list) {
         if (p.h.dead) dead++;
-        else if (p.role !== 'cop' && !p.post && Math.abs(p.h.x - pl.x) < 160 && Math.abs(p.h.z - pl.z) < 160) civ++;
+        else if (p.role !== 'cop' && !p.post && !p.keep && Math.abs(p.h.x - pl.x) < 160 && Math.abs(p.h.z - pl.z) < 160) civ++;
       }
       const tgt = Math.round(this.target * (1 - g.env.night * 0.35));
       if (civ < tgt) {
@@ -485,6 +688,7 @@ export class Peds {
         const p = this.list[i];
         if (p.proxy) continue; // removed by the sync when its owner stops sending it
         if (p.post && !p.h.dead) continue; // live clerks: heists.ts spawns and removes them
+        if (p.keep) continue; // crews, partner, family: their module removes them
         let d = Math.hypot(p.x - pl.x, p.z - pl.z);
         // keep ours alive while another player is next to them
         if (!crowd && d > 150) d = Math.min(d, g.net.minRemoteDist(p.x, p.z));
@@ -500,7 +704,9 @@ export class Peds {
         this.updateCorpse(p, dt);
         continue;
       }
-      if (!p.proxy) this.think(p, dt);
+      if (p.proxy) continue;
+      if (p.brain) p.brain(p, dt);
+      else this.think(p, dt);
     }
     this.carHits();
   }
@@ -572,7 +778,8 @@ export class Peds {
     }
   }
 
-  private moveTo(p: Ped, tx: number, tz: number, speed: number, dt: number, face = true) {
+  /** Steps a ped toward (tx, tz); returns the distance left. Call collide() after (brains too). */
+  moveTo(p: Ped, tx: number, tz: number, speed: number, dt: number, face = true) {
     const h = p.h;
     const dx = tx - h.x,
       dz = tz - h.z;
@@ -589,7 +796,7 @@ export class Peds {
     return d;
   }
 
-  private collide(p: Ped) {
+  collide(p: Ped) {
     const h = p.h;
     const r = pushCircle(h, 0.3, h.y, 1.7, true);
     // keep away from cars
@@ -766,7 +973,6 @@ export class Peds {
     }
   }
 
-  /** Armed hostile behaviour (gang, cops at 2+ stars). */
   /** Who this ped is after: the local player, or a remote one (p.target). */
   private foe(p: Ped) {
     if (!p.target) {
@@ -818,6 +1024,221 @@ export class Peds {
     if (off <= 0.08) h.yaw = dampAngle(h.yaw, post.yaw, 6, dt);
   }
 
+  // ------------------------------------------------------------------ navigation
+  private navOf(p: Ped) {
+    let n = this.navs.get(p);
+    if (!n) {
+      n = {
+        path: [],
+        pi: 0,
+        ok: false,
+        planT: 0,
+        gx: 1e9,
+        gz: 1e9,
+        dirT: 0,
+        direct: false,
+        sx: p.h.x,
+        sz: p.h.z,
+        sampT: 0.6,
+        stuck: 0,
+        sideT: 0,
+        side: 1,
+        forceT: 0,
+        lastT: -1,
+        placeT: 0,
+        mine: null,
+        theirs: null,
+        losT: 0,
+        los: false,
+        seenT: 0,
+        strafeT: 0,
+        strafe: 0,
+        burst: 0,
+        lkx: 1e9,
+        lkz: 1e9,
+        searchT: -1,
+        srx: 0,
+        srz: 0,
+      };
+      this.navs.set(p, n);
+    }
+    return n;
+  }
+
+  /** At most 3 route searches per frame across all peds. */
+  private navBudget() {
+    if (this.navStamp !== this.time) {
+      this.navStamp = this.time;
+      this.navLeft = 3;
+    }
+    return this.navLeft-- > 0;
+  }
+
+  /**
+   * Like moveTo, but finds a way: straight when clear, else along the sidewalk corners;
+   * in and out of shops through their door; side-steps when stuck. Returns the straight distance to tx,tz.
+   */
+  private navTo(p: Ped, tx: number, tz: number, speed: number, dt: number, face = true) {
+    const h = p.h;
+    const n = this.navOf(p);
+    const d = Math.hypot(tx - h.x, tz - h.z);
+    // first call after doing something else: restart stuck sampling
+    if (this.time - n.lastT > 0.25) {
+      n.sampT = 0.6;
+      n.sx = h.x;
+      n.sz = h.z;
+      n.stuck = 0;
+      n.dirT = 0;
+      n.placeT = 0;
+    }
+    n.lastT = this.time;
+    // shops: leave ours through its door, get into the target's through its door
+    n.placeT -= dt;
+    if (n.placeT <= 0) {
+      n.placeT = 0.5;
+      n.mine = placeAt(h.x, h.z);
+      n.theirs = placeAt(tx, tz);
+    }
+    let gx = tx,
+      gz = tz,
+      room = false;
+    const mp = n.mine,
+      tp = n.theirs;
+    if (mp && mp !== tp) {
+      room = true;
+      const ex = h.x - mp.ox,
+        ez = h.z - mp.oz;
+      if (Math.abs(ex * mp.ux + ez * mp.uz) > mp.door * 0.6 && ex * mp.fx + ez * mp.fz > 0.5) {
+        gx = mp.ox + mp.fx * 1.2; // line up with the door first
+        gz = mp.oz + mp.fz * 1.2;
+      } else {
+        gx = mp.ox - mp.fx * 2.6;
+        gz = mp.oz - mp.fz * 2.6;
+      }
+    } else if (tp && tp !== mp) {
+      const ex = h.x - tp.ox,
+        ez = h.z - tp.oz;
+      const ld = ex * tp.fx + ez * tp.fz;
+      if (Math.abs(ex * tp.ux + ez * tp.uz) < tp.door + 0.3 && ld > -3.5) {
+        room = true;
+        if (ld < 0.8) {
+          gx = tp.ox + tp.fx * 2;
+          gz = tp.oz + tp.fz * 2;
+        }
+      } else {
+        gx = tp.ox - tp.fx * 2.6;
+        gz = tp.oz - tp.fz * 2.6;
+      }
+    }
+    const gd = Math.hypot(gx - h.x, gz - h.z);
+    n.forceT -= dt;
+    n.dirT -= dt;
+    if (n.dirT <= 0) {
+      n.dirT = rand(0.25, 0.4);
+      n.direct = room || mp !== null || gd < 3 || (n.forceT <= 0 && gd < 60 && lineClear(h.x, h.y + 0.9, h.z, gx, h.y + 0.9, gz));
+    }
+    let wx = gx,
+      wz = gz;
+    if (!n.direct) {
+      n.planT -= dt;
+      if ((n.planT <= 0 || Math.hypot(gx - n.gx, gz - n.gz) > 8) && this.navBudget()) {
+        n.planT = rand(1.5, 2.5);
+        n.gx = gx;
+        n.gz = gz;
+        n.ok = cornerRoute(h.x, h.z, gx, gz, n.path);
+        n.pi = 0;
+      }
+      if (n.ok) {
+        // skip the corners already reached
+        while (n.pi < n.path.length) {
+          const k = n.path[n.pi];
+          cornerOf(CELLS[k >> 2], k & 3, TMP2);
+          if (Math.hypot(TMP2.x - h.x, TMP2.z - h.z) > 1.3) break;
+          n.pi++;
+        }
+        if (n.pi < n.path.length) {
+          wx = TMP2.x;
+          wz = TMP2.z;
+        }
+      }
+    }
+    // stuck: side-step for a moment, then stop trusting the straight line and replan
+    n.sampT -= dt;
+    if (n.sampT <= 0) {
+      n.sampT = 0.6;
+      const prog = Math.hypot(h.x - n.sx, h.z - n.sz);
+      n.sx = h.x;
+      n.sz = h.z;
+      if (speed > 1 && gd > 1.5 && prog < speed * 0.18) {
+        if (++n.stuck >= 2) {
+          n.stuck = 0;
+          n.sideT = rand(0.6, 1.1);
+          n.side = -n.side;
+          n.forceT = 4;
+          n.direct = false;
+          n.dirT = 4;
+          n.planT = 0;
+        }
+      } else n.stuck = 0;
+    }
+    if (n.sideT > 0) {
+      n.sideT -= dt;
+      const ax = wx - h.x,
+        az = wz - h.z;
+      const l = Math.hypot(ax, az) || 1;
+      wx = h.x + ((-az / l) * n.side - (ax / l) * 0.4) * 3;
+      wz = h.z + ((ax / l) * n.side - (az / l) * 0.4) * 3;
+    }
+    this.moveTo(p, wx, wz, speed, dt, face);
+    return d;
+  }
+
+  /** Lost sight of the player: go to where the police last saw them, then comb around it. */
+  private search(p: Ped, dt: number) {
+    const pol = this.g.police;
+    const h = p.h;
+    const n = this.navOf(p);
+    h.aim = Math.max(0, h.aim - dt * 3);
+    p.state = 'chase';
+    if (Math.hypot(n.lkx - pol.lkX, n.lkz - pol.lkZ) > 4) {
+      n.lkx = pol.lkX;
+      n.lkz = pol.lkZ;
+      n.searchT = -1;
+    }
+    if (n.searchT < 0) {
+      if (this.navTo(p, n.lkx, n.lkz, 5.2, dt) < 3) n.searchT = 0;
+      return;
+    }
+    n.searchT -= dt;
+    if (n.searchT <= 0 || Math.hypot(n.srx - h.x, n.srz - h.z) < 1.5) {
+      const a = Math.random() * Math.PI * 2,
+        r = rand(4, 16);
+      n.srx = n.lkx + Math.cos(a) * r;
+      n.srz = n.lkz + Math.sin(a) * r;
+      n.searchT = rand(4, 7);
+    }
+    this.navTo(p, n.srx, n.srz, 3.2, dt);
+  }
+
+  /** A cop about to shoot: another cop or a police car in the line of fire. */
+  private lineBlocked(p: Ped, tx: number, tz: number, d: number) {
+    const h = p.h;
+    const dx = (tx - h.x) / d,
+      dz = (tz - h.z) / d;
+    for (const o of this.list) {
+      if (o === p || o.role !== 'cop' || o.h.dead) continue;
+      const ox = o.h.x - h.x,
+        oz = o.h.z - h.z;
+      const t = ox * dx + oz * dz;
+      if (t < 0.5 || t > d - 0.5) continue;
+      if (Math.abs(ox * dz - oz * dx) < 0.8) return true;
+    }
+    if (d < 4) return false;
+    const r = this.g.vehicles.raycast(h.x, h.y + 1.3, h.z, dx, 0, dz, d - 3);
+    return !!r && r.v.kind === 'police' && r.v !== this.g.player.inCar;
+  }
+
+  /** Armed hostile behaviour (gang, cops at 2+ stars, armed clerks). keep: distance it fights from. */
   private thinkHostile(p: Ped, dt: number, keep: number, range: number, still = false) {
     const g = this.g;
     const h = p.h;
@@ -827,44 +1248,117 @@ export class Peds {
       h.speed = 0;
       return;
     }
+    const n = this.navOf(p);
     const tx = f.x,
       ty = f.y,
       tz = f.z;
     const dx = tx - h.x,
       dz = tz - h.z;
-    const d = Math.hypot(dx, dz);
-    if (h.weapon === 0) h.weapon = p.role === 'cop' && g.police.stars >= 4 ? 3 : 1;
+    const d = Math.hypot(dx, dz) || 0.01;
+    const cop = p.role === 'cop',
+      swat = cop && p.outfit === OUTFIT.swat,
+      stars = g.police.stars;
+    if (h.weapon === 0) h.weapon = swat ? 6 : cop && stars >= 4 ? 3 : 1;
+    // bat: walk right up to the target; throwables: from closer than a gun
+    if (h.weapon === 5) keep = 1.5;
+    else if (h.weapon >= 8) range = Math.min(range, 38);
     const eyeY = h.y + 1.5;
-    const seeT = (p.stateT -= 0) as number;
-    void seeT;
-    const los = d < range && lineClear(h.x, eyeY, h.z, tx, ty + 1.3, tz);
-    if (los && d < range) {
+    n.losT -= dt;
+    if (n.losT <= 0) {
+      n.losT = rand(0.15, 0.25);
+      n.los = d < range && lineClear(h.x, eyeY, h.z, tx, ty + 1.3, tz);
+    }
+    if (n.los && d < range) {
+      n.seenT += dt;
+      const want = Math.atan2(dx, dz);
       if (still) h.speed = 0;
-      else if (d > keep) this.moveTo(p, tx, tz, 4.2, dt);
-      else if (d < 4) this.moveTo(p, h.x - dx, h.z - dz, 3, dt, false);
-      else h.speed = 0;
-      h.yaw = dampAngle(h.yaw, Math.atan2(dx, dz), 12, dt);
+      else if (d > keep) this.navTo(p, tx, tz, 4.4, dt, false);
+      else if (d < 4 && h.weapon !== 5) this.moveTo(p, h.x - dx, h.z - dz, 3, dt, false);
+      else {
+        // in range: sidestep now and then instead of standing still
+        n.strafeT -= dt;
+        if (n.strafeT <= 0) {
+          n.strafeT = rand(1, 2.5);
+          n.strafe = Math.random() < 0.35 ? 0 : Math.random() < 0.5 ? -1 : 1;
+        }
+        if (n.strafe) this.moveTo(p, h.x - (dz / d) * n.strafe * 2, h.z + (dx / d) * n.strafe * 2, 2.2, dt, false);
+        else h.speed = 0;
+      }
+      h.yaw = dampAngle(h.yaw, want, 12, dt);
       h.aim = Math.min(1, h.aim + dt * 5);
       h.aimPitch = Math.atan2(ty + 1.1 - eyeY, d);
-      if (p.fireCD <= 0 && Math.abs(wrapAngle(h.yaw - Math.atan2(dx, dz))) < 0.3) {
-        const kind = h.weapon as WeaponKind;
-        p.fireCD = kind === 3 ? rand(1.1, 1.6) : kind === 2 ? 0.12 : rand(0.45, 0.9);
-        g.weapons.npcFire(p, kind, tx, ty + 1.1, tz, d);
+      if (p.fireCD <= 0 && n.seenT > 0.25 && Math.abs(wrapAngle(h.yaw - want)) < 0.3) {
+        if (cop && this.lineBlocked(p, tx, tz, d)) {
+          // a colleague or a police car in the way: move aside first
+          p.fireCD = 0.3;
+          if (!still) {
+            n.strafe = n.strafe || 1;
+            n.strafeT = Math.max(n.strafeT, 0.8);
+          }
+        } else {
+          const kind = h.weapon as WeaponKind;
+          if (kind === 2 || kind === 6) {
+            // automatic: short bursts
+            if (n.burst <= 0) n.burst = 3 + Math.floor(Math.random() * 3);
+            n.burst--;
+            p.fireCD = n.burst > 0 ? (kind === 2 ? 0.085 : 0.11) : rand(0.6, 1.2);
+          } else p.fireCD = kind === 3 ? rand(1.1, 1.6) : kind === 7 ? rand(1.6, 2.4) : kind >= 8 ? rand(3, 5) : kind === 5 ? 0.7 : rand(0.45, 0.9);
+          // aim: rank and wanted level, worse on the move and right after spotting the target
+          const base = p.accuracy;
+          let acc = cop ? (swat ? 0.5 : 0.2) + 0.06 * stars : base;
+          if (h.speed > 1) acc *= 0.65;
+          if (n.seenT < 0.8) acc *= 0.5 + n.seenT * 0.6;
+          p.accuracy = acc;
+          g.weapons.npcFire(p, kind, tx, ty + 1.1, tz, d);
+          p.accuracy = base;
+        }
       }
-    } else {
-      h.aim = Math.max(0, h.aim - dt * 3);
-      if (still) {
-        h.speed = 0;
-        h.yaw = dampAngle(h.yaw, Math.atan2(dx, dz), 4, dt);
-      } else this.moveTo(p, tx, tz, 5.6, dt);
+      return;
     }
+    n.seenT = 0;
+    h.aim = Math.max(0, h.aim - dt * 3);
+    if (still) {
+      h.speed = 0;
+      h.yaw = dampAngle(h.yaw, Math.atan2(dx, dz), 4, dt);
+      return;
+    }
+    if (cop && !p.target) {
+      // someone has eyes on the player (radio): close in; else search where they were last seen
+      if (g.police.seen) this.navTo(p, tx, tz, 5.6, dt);
+      else this.search(p, dt);
+      return;
+    }
+    if (p.role === 'gang' && d > 70) {
+      p.hostile = false;
+      p.target = 0;
+      this.assignWalk(p);
+      return;
+    }
+    this.navTo(p, tx, tz, 5.2, dt);
   }
 
   private thinkCop(p: Ped, dt: number) {
     const g = this.g;
     const h = p.h;
     const pl = g.player;
-    const stars = g.police.stars;
+    const pol = g.police;
+    const stars = pol.stars;
+    // crew called back: run to the nearer door of the car
+    const car = pol.recall(p);
+    if (car) {
+      car.doorPos(TMP, 1);
+      let x = TMP.x,
+        z = TMP.z;
+      car.doorPos(TMP, -1);
+      if ((TMP.x - h.x) ** 2 + (TMP.z - h.z) ** 2 < (x - h.x) ** 2 + (z - h.z) ** 2) {
+        x = TMP.x;
+        z = TMP.z;
+      }
+      h.aim = Math.max(0, h.aim - dt * 3);
+      p.state = 'chase';
+      this.navTo(p, x, z, 5.4, dt);
+      return;
+    }
     // shot by another player: fight them (no arrest, that's their own police's job)
     if (p.target && p.hostile) {
       this.thinkHostile(p, dt, 14, 45);
@@ -880,24 +1374,51 @@ export class Peds {
       return;
     }
     const d = Math.hypot(pl.x - h.x, pl.z - h.z);
+    // roadblock: hold the spot until the player comes close
+    const post = pol.guard(p);
+    if (post && d > 45) {
+      p.state = 'chase';
+      if (Math.hypot(post.x - h.x, post.z - h.z) > 2) {
+        h.aim = Math.max(0, h.aim - dt * 3);
+        this.navTo(p, post.x, post.z, 4, dt);
+      } else this.thinkHostile(p, dt, 0, 70, true);
+      return;
+    }
+    // no running after a car speeding off: shoot while in range, then back to patrol
+    const pc = pl.inCar;
+    if (pc && d > 40 && !p.car && (Math.abs(pc.speed) > 4 || d > 80)) {
+      if (stars >= 2 && d < 60) {
+        p.state = 'chase';
+        this.thinkHostile(p, dt, 0, 60, true);
+        return;
+      }
+      h.aim = Math.max(0, h.aim - dt * 3);
+      if (p.state !== 'walk' && p.state !== 'idle') this.assignWalk(p);
+      this.walk(p, dt);
+      return;
+    }
+    p.state = 'chase';
     if (stars >= 2 || p.hostile) {
-      this.thinkHostile(p, dt, stars >= 4 ? 10 : 14, 45);
-      if (d < 1.6 && !pl.inCar && pl.speed < 2.5) g.police.arrestProgress(dt);
+      this.thinkHostile(p, dt, p.outfit === OUTFIT.swat ? 12 : stars >= 4 ? 10 : 14, 45);
+      if (d < 1.6 && !pc && pl.speed < 2.5) pol.arrestProgress(dt);
       return;
     }
     // 1 star: run and arrest
+    if (pol.searching) {
+      this.search(p, dt);
+      return;
+    }
     h.weapon = 1;
     h.aim = Math.min(1, h.aim + dt * 3);
-    if (pl.inCar) {
-      const v = pl.inCar;
-      v.doorPos(TMP);
-      const dd = this.moveTo(p, TMP.x, TMP.z, 5.6, dt);
-      if (dd < 2.2 && Math.abs(v.speed) < 1.2) g.police.arrestProgress(dt);
+    if (pc) {
+      pc.doorPos(TMP);
+      const dd = this.navTo(p, TMP.x, TMP.z, 5.6, dt);
+      if (dd < 2.2 && Math.abs(pc.speed) < 1.2) pol.arrestProgress(dt);
     } else {
-      const dd = this.moveTo(p, pl.x, pl.z, 5.8, dt);
+      const dd = this.navTo(p, pl.x, pl.z, 5.8, dt);
       if (dd < 1.4) {
         h.speed = 0;
-        if (pl.speed < 3) g.police.arrestProgress(dt);
+        if (pl.speed < 3) pol.arrestProgress(dt);
       }
     }
   }

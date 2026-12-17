@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { pushCircle, raycast } from '../world/colliders';
 import { groundY, RIVER, SPAWNS, EIFFEL, inWater } from '../world/layout';
 import { Human, type Look, type WeaponKind } from './humans';
-import { WEAPONS } from './weapons';
+import { WEAPONS, isMelee, isThrowable } from './weapons';
 import { clamp, damp, dampAngle, lerp, rand, wrapAngle } from '../util';
 import type { Game } from './game';
 import type { Vehicle } from './vehicles';
@@ -43,9 +43,10 @@ export class Player {
   deadT = 0;
   busted = false;
   weapon: WeaponKind = 1;
-  owned = [true, true, false, false, false];
-  clip = [0, 12, 0, 0, 0];
-  ammo = [0, 60, 0, 0, 0];
+  // one entry per weapon slot (WEAPONS / WeaponKind 0-9)
+  owned = [true, true, false, false, false, false, false, false, false, false];
+  clip = [0, 12, 0, 0, 0, 0, 0, 0, 0, 0];
+  ammo = [0, 60, 0, 0, 0, 0, 0, 0, 0, 0];
   reloadT = 0;
   fireCD = 0;
   aimT = 0;
@@ -108,6 +109,11 @@ export class Player {
     this.camPos.set(x - Math.sin(yaw) * 4, h.y + 2, z - Math.cos(yaw) * 4);
   }
 
+  /** Looking through the sniper scope (narrow FOV + overlay). */
+  get scoped() {
+    return this.aiming && this.weapon === 7 && !this.inCar && !this.dead && !this.busted;
+  }
+
   start() {
     const s = SPAWNS.player;
     const yaw = Math.atan2(EIFFEL.x - s.x, EIFFEL.z - s.z);
@@ -132,7 +138,12 @@ export class Player {
       this.ammo[kind] -= take;
       return true;
     }
-    this.reloadT = kind === 3 ? 1.5 : kind === 4 ? 1.8 : kind === 2 ? 1.3 : 1.0;
+    // throwables: just take the next one out of the pocket
+    if (isThrowable(kind)) {
+      this.reloadT = 0.45;
+      return true;
+    }
+    this.reloadT = kind === 3 ? 1.5 : kind === 4 ? 1.8 : kind === 2 ? 1.3 : kind === 6 ? 1.4 : kind === 7 ? 2.0 : 1.0;
     this.g.audio.reload();
     return true;
   }
@@ -235,7 +246,7 @@ export class Player {
     this.camYaw = v.h;
     this.enterCD = 0.5;
     g.audio.doorOpen({ x: v.x, y: v.y + 1, z: v.z });
-    if (v.kind === 'police') g.hud.note('Voiture de police volée — sirène : touche G');
+    if (v.spec.siren) g.hud.note(v.kind === 'police' ? 'Voiture de police volée — sirène : touche G' : 'Véhicule d’urgence volé — sirène : touche G');
     return true;
   }
 
@@ -294,8 +305,9 @@ export class Player {
     this.fireCD -= dt;
     // camera look
     if (g.started) {
-      this.camYaw -= inp.mouseDX * this.sens * (this.aiming ? 0.6 : 1);
-      this.camPitch = clamp(this.camPitch - inp.mouseDY * this.sens * (this.aiming ? 0.6 : 1), -1.25, 0.9);
+      const sk = this.scoped ? 0.22 : this.aiming ? 0.6 : 1;
+      this.camYaw -= inp.mouseDX * this.sens * sk;
+      this.camPitch = clamp(this.camPitch - inp.mouseDY * this.sens * sk, -1.25, 0.9);
       if (inp.mouseDX !== 0 || inp.mouseDY !== 0) this.camIdle = 0;
     }
     this.camIdle += dt;
@@ -314,17 +326,21 @@ export class Player {
 
     // weapon switching
     // (the gun-shop menu uses the number keys while it is open)
-    if (!g.heists.shopping) for (let k = 0; k < 5; k++) if (inp.hit('Digit' + (k + 1)) && this.owned[k]) this.switchTo(k as WeaponKind);
-    if (inp.wheel !== 0) {
+    if (!this.owned[this.weapon] && this.fireCD <= 0) this.switchTo(this.owned[1] && this.clip[1] + this.ammo[1] > 0 ? 1 : 0);
+    // 1-9 = slots 0-8, 0 = slot 9
+    const N = WEAPONS.length;
+    if (!g.heists.shopping && !g.dating.busy && !g.casino.open)
+      for (let k = 0; k < N; k++) if (inp.hit('Digit' + (k === 9 ? 0 : k + 1)) && this.owned[k]) this.switchTo(k as WeaponKind);
+    if (inp.wheel !== 0 && !g.casino.open) {
       const dir = inp.wheel > 0 ? 1 : -1;
       let k = this.weapon as number;
-      for (let i = 0; i < 5; i++) {
-        k = (k + dir + 5) % 5;
+      for (let i = 0; i < N; i++) {
+        k = (k + dir + N) % N;
         if (this.owned[k] && (!this.inCar || k <= 2)) break;
       }
       this.switchTo(k as WeaponKind);
     }
-    if (inp.hit('KeyR') && this.reloadT <= 0 && this.weapon > 0) this.autoReload(this.weapon);
+    if (inp.hit('KeyR') && this.reloadT <= 0 && !isMelee(this.weapon)) this.autoReload(this.weapon);
     if (this.reloadT > 0) {
       this.reloadT -= dt;
       if (this.reloadT <= 0) this.autoReload(this.weapon, true);
@@ -346,7 +362,7 @@ export class Player {
     this.weapon = k;
     this.reloadT = 0;
     this.fireCD = Math.max(this.fireCD, 0.25);
-    if (k > 0 && this.clip[k] === 0) this.autoReload(k);
+    if (!isMelee(k) && this.clip[k] === 0) this.autoReload(k);
     this.g.audio.uiClick();
   }
 
@@ -368,7 +384,7 @@ export class Player {
     v.handbrake = inp.down('Space');
     v.horn = inp.down('KeyH');
     v.inBrake = 0;
-    if (inp.hit('KeyG') && v.kind === 'police') v.siren = !v.siren;
+    if (inp.hit('KeyG') && v.spec.siren) v.siren = !v.siren;
     this.speed = Math.hypot(v.vx, v.vz);
     // keep the body with the car (for explosions etc.)
     const h = this.h;
@@ -541,15 +557,26 @@ export class Player {
     const wantAim = this.aiming || this.aimT > 0;
     h.aim = damp(h.aim, wantAim && k > 0 ? 1 : 0, 14, dt);
     h.aimPitch = this.camPitch + 0.08;
+    const cam = g.camera;
+    // throw arc while aiming a grenade / Molotov that is in hand
+    if (isThrowable(k) && this.aiming && !this.inCar && !this.swimming && this.clip[k] > 0 && this.reloadT <= 0) {
+      cam.getWorldDirection(CAMF);
+      g.weapons.aimThrow(cam.position.x, cam.position.y, cam.position.z, CAMF.x, CAMF.y, CAMF.z);
+    }
     const trigger = def.auto ? inp.lmb : inp.lmbHit;
-    if (!trigger || this.fireCD > 0) return;
+    if (!trigger || this.fireCD > 0 || g.casino.open) return;
     if (this.swimming) return;
-    if (this.inCar && k === 0) return;
-    if (k === 0) {
+    // no bat / throwing / long guns from a car seat (3-4 kept as before when held while getting in)
+    if (this.inCar && (isMelee(k) || k > 4)) return;
+    if (isMelee(k)) {
       this.fireCD = def.rate;
       this.aimT = 0.4;
       h.yaw = this.camYaw;
-      if (!g.weapons.punch(h, true)) g.net.punch(h);
+      if (!g.weapons.punch(h, true, k)) {
+        if (k === 5) g.net.punch(h, WEAPONS[5].dmg + rand(0, 10), WEAPONS[5].range);
+        else g.net.punch(h);
+      }
+      g.net.swing(k);
       return;
     }
     if (this.reloadT > 0) return;
@@ -563,8 +590,15 @@ export class Player {
     this.fireCD = def.rate;
     this.clip[k]--;
     this.aimT = 1.2;
-    const cam = g.camera;
     cam.getWorldDirection(CAMF);
+    if (isThrowable(k)) {
+      h.yaw = this.camYaw;
+      g.weapons.playerThrow(k, cam.position.x, cam.position.y, cam.position.z, CAMF.x, CAMF.y, CAMF.z);
+      this.aimT = 0.5;
+      // last one gone: the slot empties (update() switches away once the throw animation is over)
+      if (this.clip[k] === 0 && !this.autoReload(k)) this.owned[k] = false;
+      return;
+    }
     if (this.inCar) {
       const v = this.inCar;
       // drive-by: shoot from the driver window
@@ -578,12 +612,13 @@ export class Player {
       g.peds.renderer.muzzle(h, MUZ);
       h.recoil = 1;
     }
-    const spreadK = this.aiming ? 0.6 : this.inCar ? 1.8 : 1.3 + clamp(this.speed / 6, 0, 1);
+    // the sniper is only accurate through the scope
+    const spreadK = k === 7 ? (this.scoped ? 0.3 : 30) : this.aiming ? 0.6 : this.inCar ? 1.8 : 1.3 + clamp(this.speed / 6, 0, 1);
     g.weapons.playerFire(k, MUZ, cam.position.x, cam.position.y, cam.position.z, CAMF.x, CAMF.y, CAMF.z, spreadK);
-    g.fx.shake = Math.max(g.fx.shake, k === 3 ? 0.22 : k === 4 ? 0.3 : k === 2 ? 0.05 : 0.08);
+    g.fx.shake = Math.max(g.fx.shake, k === 3 ? 0.22 : k === 4 ? 0.3 : k === 7 ? 0.2 : k === 2 ? 0.05 : k === 6 ? 0.07 : 0.08);
     // recoil kick
-    this.camPitch += k === 3 ? 0.03 : k === 2 ? 0.004 : k === 4 ? 0.04 : 0.012;
-    this.camYaw += rand(-1, 1) * (k === 2 ? 0.004 : 0.002);
+    this.camPitch += k === 3 ? 0.03 : k === 2 ? 0.004 : k === 4 ? 0.04 : k === 7 ? 0.05 : k === 6 ? 0.007 : 0.012;
+    this.camYaw += rand(-1, 1) * (k === 2 || k === 6 ? 0.004 : 0.002);
     if (this.clip[k] === 0) this.autoReload(k);
   }
 
@@ -618,7 +653,8 @@ export class Player {
       const aim = this.aiming;
       dist = aim ? 2.3 : 4.0;
       off = aim ? 0.72 : 0.55;
-      fovT = aim ? (this.weapon === 1 ? 48 : 52) : 62 + clamp((this.speed - 4) / 3, 0, 1) * 6;
+      const w = this.weapon;
+      fovT = this.scoped ? 14 : aim && !isMelee(w) ? (w === 1 ? 48 : isThrowable(w) ? 56 : 52) : 62 + clamp((this.speed - 4) / 3, 0, 1) * 6;
     }
     this.camDist = damp(this.camDist, dist, 9, dt);
     this.fov = damp(this.fov, fovT, 8, dt);

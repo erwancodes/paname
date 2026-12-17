@@ -2,8 +2,8 @@
 import * as THREE from 'three';
 import { groundY } from '../world/layout';
 import { pushCircle } from '../world/colliders';
-import { WEAPONS } from './weapons';
-import type { WeaponKind } from './humans';
+import { WEAPONS, isThrowable } from './weapons';
+import { gunGeo, type WeaponKind } from './humans';
 import type { Game } from './game';
 
 export type PickKind = 'weapon' | 'health' | 'armor' | 'cash';
@@ -24,7 +24,9 @@ export interface Pickup {
 }
 
 const COLORS: Record<PickKind, number> = { weapon: 0xffc640, health: 0xff3b3b, armor: 0x4f8dff, cash: 0x6fe05a };
-const WCOL = ['#ffffff', '#ffc640', '#ffc640', '#ffc640', '#ff7a1a'];
+const WCOL = ['#ffffff', '#ffc640', '#ffc640', '#ffc640', '#ff7a1a', '#ffc640', '#ffc640', '#ffc640', '#ff7a1a', '#ff7a1a'];
+/** explosives glow orange */
+const hot = (k: number) => k === 4 || k >= 8;
 
 function gunMesh(kind: WeaponKind, mat: THREE.Material) {
   const g = new THREE.Group();
@@ -33,6 +35,14 @@ function gunMesh(kind: WeaponKind, mat: THREE.Material) {
     m.position.set(x, y, z);
     g.add(m);
   };
+  if (kind >= 5) {
+    // bat, rifles, grenade, bottle: same model as in the hands, centred and a bit bigger when small
+    const geo = gunGeo(kind);
+    geo.center();
+    g.add(new THREE.Mesh(geo, mat));
+    g.scale.setScalar(isThrowable(kind) ? 4 : kind === 5 ? 1.5 : 1.8);
+    return g;
+  }
   if (kind === 1) {
     box(0.04, 0.05, 0.2, 0, 0.03, 0.02);
     box(0.035, 0.11, 0.05, 0, -0.05, -0.05);
@@ -88,6 +98,12 @@ export class Pickups {
     this.add('health', -600, 40, 0, 100, 45);
     this.add('weapon', -620, -120, 3, 24, 60);
     this.add('armor', 860, 70, 0, 100, 60);
+    this.add('weapon', -360, 455, 5, 1, 60);
+    this.add('weapon', -400, 540, 8, 3, 90);
+    this.add('weapon', 580, -40, 6, 60, 90);
+    this.add('weapon', 160, -80, 9, 3, 75);
+    this.add('weapon', 880, 90, 7, 10, 120);
+    this.add('weapon', -640, 20, 8, 3, 90);
   }
 
   private beamMat(c: number) {
@@ -113,7 +129,7 @@ export class Pickups {
     const item = new THREE.Group();
     item.name = 'item';
     let mesh: THREE.Object3D;
-    if (kind === 'weapon') mesh = gunMesh(weapon as WeaponKind, this.itemMat(weapon === 4 ? 0xff7a1a : col));
+    if (kind === 'weapon') mesh = gunMesh(weapon as WeaponKind, this.itemMat(hot(weapon) ? 0xff7a1a : col));
     else if (kind === 'health') mesh = new THREE.Mesh(this.crossGeo, this.itemMat(col));
     else if (kind === 'armor') {
       mesh = new THREE.Mesh(this.shieldGeo, this.itemMat(col));
@@ -131,7 +147,7 @@ export class Pickups {
     item.add(mesh);
     item.position.y = 0.9;
     root.add(item);
-    const beam = new THREE.Mesh(this.beamGeo, this.beamMat(kind === 'weapon' && weapon === 4 ? 0xff7a1a : col));
+    const beam = new THREE.Mesh(this.beamGeo, this.beamMat(kind === 'weapon' && hot(weapon) ? 0xff7a1a : col));
     beam.scale.set(kind === 'cash' ? 0.6 : 1, kind === 'cash' ? 0.4 : 1, kind === 'cash' ? 0.6 : 1);
     root.add(beam);
     const ring = new THREE.Mesh(this.ringGeo, this.beamMat(col));
@@ -157,7 +173,7 @@ export class Pickups {
       t: 0,
       life: respawn > 0 ? 1e9 : 40,
       mesh: root,
-      color: kind === 'weapon' ? WCOL[weapon] : '#' + col.toString(16).padStart(6, '0'),
+      color: kind === 'weapon' ? (WCOL[weapon] ?? '#ffc640') : '#' + col.toString(16).padStart(6, '0'),
     };
     this.list.push(p);
     return p;
@@ -169,7 +185,7 @@ export class Pickups {
   }
   weaponDrop(x: number, z: number, kind: WeaponKind) {
     const def = WEAPONS[kind];
-    const amt = kind === 4 ? 2 : Math.max(def.clip, Math.round(def.clip * 1.5));
+    const amt = kind === 4 || isThrowable(kind) ? 2 : kind === 5 ? 1 : Math.max(def.clip, Math.round(def.clip * 1.5));
     this.add('weapon', x + (Math.random() - 0.5), z + (Math.random() - 0.5), kind, amt, 0);
   }
 

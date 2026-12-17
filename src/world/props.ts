@@ -340,6 +340,15 @@ export interface Props {
   update(time: number, night: number, camX: number, camZ: number): void;
   lamps: { x: number; z: number }[];
   trees: { x: number; z: number }[];
+  /** where a passer-by can sit: bench seats and café chairs (yaw = the way the sitter faces) */
+  seats: Seat[];
+}
+export interface Seat {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  bench: boolean;
 }
 
 interface SideLine {
@@ -436,6 +445,13 @@ export function buildProps(): Props {
 
   const trees: { x: number; z: number }[] = [];
   const lamps: { x: number; z: number }[] = [];
+  const seats: Seat[] = [];
+  /** seat at local (lx, lz) of a prop placed at (x, z) turned by rot, sitter facing `face` */
+  const seat = (x: number, z: number, rot: number, lx: number, lz: number, face: number, bench: boolean) => {
+    const c = Math.cos(rot),
+      s = Math.sin(rot);
+    seats.push({ x: x + lx * c + lz * s, y: SIDEWALK_Y, z: z - lx * s + lz * c, yaw: face, bench });
+  };
 
   const addTree = (x: number, z: number, y = SIDEWALK_Y, grateOn = true) => {
     if (nearEtoile(x, z) || occupied(x, z, 1.2)) return;
@@ -490,6 +506,8 @@ export function buildProps(): Props {
             occupy(q.x, q.z, 1.1);
             const yaw = Math.atan2(-sd.nx, -sd.nz);
             iBenchW.add(q.x, SIDEWALK_Y, q.z, yaw);
+            seat(q.x, q.z, yaw, -0.45, -0.04, yaw, true);
+            seat(q.x, q.z, yaw, 0.45, -0.04, yaw, true);
             iBenchI.add(q.x, SIDEWALK_Y, q.z, yaw);
             addBox(q.x, q.z, 0.9, 0.3, yaw, SIDEWALK_Y, 0.9, Mat.Wood);
           }
@@ -515,7 +533,10 @@ export function buildProps(): Props {
           occupy(p.x, p.z, 0.9);
           const yaw = Math.atan2(dx, dz) + Math.PI / 2;
           iTable.add(p.x, SIDEWALK_Y, p.z, yaw);
-          iChair.add(p.x, SIDEWALK_Y, p.z, yaw + rng.range(-0.2, 0.2));
+          const cy = yaw + rng.range(-0.2, 0.2);
+          iChair.add(p.x, SIDEWALK_Y, p.z, cy);
+          // each chair faces the table: local -x for the one at +x and the other way round
+          for (const side of [-1, 1]) seat(p.x, p.z, cy, side * 0.7, 0, Math.atan2(-side * Math.cos(cy), side * Math.sin(cy)), false);
           addCircle(p.x, p.z, 0.75, 0, 1, Mat.Wood);
         }
       }
@@ -715,6 +736,7 @@ export function buildProps(): Props {
     group,
     lamps,
     trees,
+    seats,
     update(time, night, camX, camZ) {
       if ((camX - lastCX) ** 2 + (camZ - lastCZ) ** 2 > 400) {
         lastCX = camX;

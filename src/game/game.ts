@@ -14,7 +14,7 @@ import { Input } from './input';
 import { Vehicles, carWarmupMaterials, type Vehicle, type CarKind } from './vehicles';
 import { Traffic } from './traffic';
 import { Peds } from './peds';
-import { Weapons } from './weapons';
+import { Weapons, WEAPONS } from './weapons';
 import { Player } from './player';
 import { Police } from './police';
 import { HUD } from './hud';
@@ -22,8 +22,13 @@ import { Pickups } from './pickups';
 import { Net } from './net';
 import { Sync } from './sync';
 import { Heists } from './heists';
+import { Dating } from './dating';
+import { Casino } from './casino';
+import { Doors } from './doors';
+import { Emergency } from './emergency';
 import { Admin } from './admin';
 import { BigMap } from './bigmap';
+import { Ambient } from './ambient';
 import { SPAWNS, groundY, nearestEdge } from '../world/layout';
 import { clamp, rand } from '../util';
 
@@ -67,8 +72,13 @@ export class Game {
   sync: Sync;
   pickups: Pickups;
   heists: Heists;
+  dating: Dating;
+  casino: Casino;
+  doors: Doors;
+  emergency: Emergency;
   admin: Admin;
   bigmap: BigMap;
+  ambient: Ambient;
   stats = { kills: 0, cops: 0, cars: 0, helis: 0 };
   started = false;
   paused = false;
@@ -76,6 +86,7 @@ export class Game {
   time = 0;
   private engines: EngSlot[] = [];
   private sirens: SirenSlot[] = [];
+  private sirTop: Vehicle[] = [];
   private last = performance.now();
   private ambT = 0;
 
@@ -129,13 +140,21 @@ export class Game {
     this.player = new Player(this);
     this.peds.renderer.add(this.player.h);
     this.police = new Police(this);
+    this.emergency = new Emergency(this);
     this.hud = new HUD(this);
     this.net = new Net(this);
     this.sync = new Sync(this);
     this.pickups = new Pickups(this);
     this.heists = new Heists(this);
+    this.dating = new Dating(this);
+    this.casino = new Casino(this);
+    this.doors = new Doors(this);
+    // a Molotov fire on the ground: the fire brigade comes (only the thrower's client reports it)
+    this.weapons.onGroundFire = (x, z) => this.emergency.report('fire', x, z);
+    this.emergency.onWater = (x, z, r, dt) => this.weapons.douse(x, z, r, dt);
     this.admin = new Admin(this);
     this.bigmap = new BigMap(this);
+    this.ambient = new Ambient(this);
     this.player.start();
     this.parkStartCar();
     addEventListener('resize', () => this.resize());
@@ -381,7 +400,7 @@ export class Game {
     const pl = this.player;
     if (busted) {
       const lost = pl.fine(0.15);
-      for (let k = 1; k < 5; k++) {
+      for (let k = 1; k < WEAPONS.length; k++) {
         pl.owned[k] = k === 1;
         pl.clip[k] = k === 1 ? 12 : 0;
         pl.ammo[k] = k === 1 ? 24 : 0;
@@ -436,10 +455,15 @@ export class Game {
     this.police.update(dt);
     this.vehicles.update(dt, this.camera.position.x, this.camera.position.z, this.env.night);
     this.peds.update(dt);
+    this.emergency.update(dt);
+    this.ambient.update(dt);
     this.weapons.update(dt);
     this.peds.renderer.simulate(dt);
     this.pickups.update(dt);
     this.heists.update(dt);
+    this.dating.update(dt);
+    this.casino.update(dt);
+    this.doors.update(dt);
     pl.updateCamera(dt);
     this.peds.renderer.render();
     this.fx.update(dt);
@@ -494,7 +518,7 @@ export class Game {
       const kind = v.kind;
       if (!free.s || free.kind !== kind) {
         free.s?.dispose();
-        free.s = a.createEngine(kind === 'sport' ? 'sport' : kind === 'van' ? 'van' : 'car');
+        free.s = a.createEngine(v.spec.engine);
         free.kind = kind;
       }
     }
@@ -519,12 +543,24 @@ export class Game {
       e.s.setVolume(v === pl.inCar ? 1 : 0.7);
     }
     // sirens: 2 nearest active
-    const sir = this.vehicles.list
-      .filter((v) => v.siren && !v.exploded)
-      .map((v) => ({ v, d: (v.x - cx) ** 2 + (v.z - cz) ** 2 }))
-      .sort((p, q) => p.d - q.d)
-      .slice(0, 2)
-      .map((o) => o.v);
+    // (one pass, no allocation: roadblocks and emergency runs keep many sirens on)
+    const sir = this.sirTop;
+    sir.length = 0;
+    let d0 = Infinity,
+      d1 = Infinity;
+    for (const v of this.vehicles.list) {
+      if (!v.siren || v.exploded) continue;
+      const d = (v.x - cx) ** 2 + (v.z - cz) ** 2;
+      if (d < d0) {
+        if (sir.length) sir[1] = sir[0];
+        sir[0] = v;
+        d1 = d0;
+        d0 = d;
+      } else if (d < d1) {
+        sir[1] = v;
+        d1 = d;
+      }
+    }
     while (this.sirens.length < 2) this.sirens.push({ v: null, s: null });
     for (const s of this.sirens) if (s.v && !sir.includes(s.v)) s.v = null;
     for (const v of sir) {

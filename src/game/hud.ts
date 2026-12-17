@@ -1,6 +1,6 @@
 // DOM HUD: money, weapon, wanted stars, health/armour, rotating minimap, street names, speed, messages, title screen.
 import { CELLS, ROADS, RIVER, ETOILE, WORLD, CHAMP, TUILERIES, CONCORDE, LOUVRE, TROCA, SPAWNS, streetAt, districtAt } from '../world/layout';
-import { WEAPONS } from './weapons';
+import { WEAPONS, isMelee, isThrowable } from './weapons';
 import { clamp, fmtMoney } from '../util';
 import { getPlaces, placeCenter } from '../world/places';
 import type { Game } from './game';
@@ -17,6 +17,16 @@ const CSS = `
 .wpn .ammo{font-size:26px;color:#fff;text-shadow:0 2px 3px #000}
 .wpn .ammo small{font-size:18px;color:#bbb}
 .wpn .reload{font-size:15px;color:#ffcf4a}
+.wpn .ico{display:inline-block;width:66px;height:26px;color:#fff;filter:drop-shadow(0 2px 2px #000)}
+.wpn .ico svg{display:block;width:100%;height:100%;fill:currentColor}
+.scope{position:absolute;inset:0;pointer-events:none;opacity:0;transition:opacity .08s;background:radial-gradient(circle at 50% 50%,transparent 0,transparent 37vmin,rgba(0,0,0,.6) 37.3vmin,#000 39vmin)}
+.scope i{position:absolute;background:rgba(0,0,0,.85)}
+.scope .h{left:0;right:0;top:50%;height:2px;margin-top:-1px}
+.scope .v{top:0;bottom:0;left:50%;width:2px;margin-left:-1px}
+.scope .h2{left:calc(50% - 37vmin);width:30vmin;top:50%;height:6px;margin-top:-3px}
+.scope .h3{right:calc(50% - 37vmin);width:30vmin;top:50%;height:6px;margin-top:-3px}
+.scope .v2{top:calc(50% + 7vmin);height:30vmin;left:50%;width:6px;margin-left:-3px}
+.scope b{position:absolute;left:50%;top:50%;width:4px;height:4px;margin:-2px 0 0 -2px;border-radius:2px;background:#ff3a2a}
 .stars{margin-top:8px;font-size:34px;letter-spacing:2px;line-height:1;text-shadow:0 2px 3px #000}
 .stars span{color:rgba(255,255,255,.18)}
 .stars span.on{color:#f4f4f4}
@@ -138,6 +148,21 @@ const el = (tag: string, cls = '', html = '') => {
   return e;
 };
 
+// weapon silhouettes for the top-right display (viewBox 64x24, muzzle to the right), one per WEAPONS slot
+const svg = (d: string) => `<svg viewBox="0 0 64 24" aria-hidden="true">${d}</svg>`;
+const WEAPON_ICONS = [
+  svg('<path d="M23 7a3 3 0 0 1 3-3h13a5 5 0 0 1 5 5v7a7 7 0 0 1-7 7H28a5 5 0 0 1-5-5z"/><path d="M19 11a3 3 0 0 1 4-3v8a3 3 0 0 1-4-2z"/>'),
+  svg('<path d="M20 6h30v6H31l-1 3h-4l-2 8h-8l3-11h-1z"/>'),
+  svg('<path d="M12 6h40v6H41v3h-6v-3h-5l-2 11h-7l2-11h-9z"/>'),
+  svg('<path d="M3 11l12-4h45v4H38v3h-9l-1 2h-7l-1-2-4 2H3z"/>'),
+  svg('<path d="M3 8h51v6H3zM54 7l7 4-7 4zM22 14h5v7h-5zM33 14h5v5h-5z"/>'),
+  svg('<path d="M3 11h4v3H3zM7 11.5l40-4.5a5 5 0 0 1 0 10L7 13.5z"/>'),
+  svg('<path d="M2 9l11-3h12V5h29v3h8v2h-8v2H39l-2 2h-3l2 8h-6l-2-8h-3l-2 4h-6l1-4-6-1-10 2z"/>'),
+  svg('<path d="M2 10l11-3h13V6h26v2h10v2H26v2H23l-3 5h-6l1-5-13 1zM19 1h16v3H19zM24 4h4v2h-4z"/>'),
+  svg('<circle cx="32" cy="15" r="8"/><path d="M28 4h8v4h-8zM36 4l7-2v3l-7 2z"/>'),
+  svg('<path d="M28 10h8v12a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2zM30 4h4v6h-4z"/><path d="M31 4c-2-2 0-4 2-4 0 2 3 2 1 4z" fill="#ff8a30"/>'),
+];
+
 export const MAP_SCALE = 0.5; // px per metre on the base map
 export class HUD {
   root: HTMLElement;
@@ -147,6 +172,9 @@ export class HUD {
   private wName = el('span', 'name');
   private wAmmo = el('span', 'ammo');
   private wRel = el('span', 'reload');
+  private wIcon = el('span', 'ico');
+  private scope = el('div', 'scope', '<i class="h"></i><i class="v"></i><i class="h2"></i><i class="h3"></i><i class="v2"></i><b></b>');
+  private scopeOn = false;
   private stars = el('div', 'stars');
   private starEls: HTMLElement[] = [];
   private mapC = document.createElement('canvas');
@@ -194,7 +222,7 @@ export class HUD {
     // top right
     const tr = el('div', 'tr');
     const wpn = el('div', 'wpn');
-    wpn.append(this.wRel, this.wName, this.wAmmo);
+    wpn.append(this.wRel, this.wIcon, this.wName, this.wAmmo);
     for (let i = 0; i < 5; i++) {
       const s = el('span', '', '★');
       this.starEls.push(s);
@@ -212,7 +240,7 @@ export class HUD {
     this.chatIn.maxLength = 140;
     this.chatIn.placeholder = 'Message… (Entrée pour envoyer)';
     this.chatEl.append(this.chatIn);
-    this.hud.append(tr, map, this.place, this.speed, this.cross, this.notes, this.arrest, this.statsEl, this.feedEl, this.chatEl, this.boardEl);
+    this.hud.append(this.scope, tr, map, this.place, this.speed, this.cross, this.notes, this.arrest, this.statsEl, this.feedEl, this.chatEl, this.boardEl);
     this.root.append(this.vig, this.hud, this.bigEl, this.streakEl, this.pauseEl, this.title);
     // title screen
     this.title.innerHTML = `
@@ -230,7 +258,7 @@ export class HUD {
       <div class="keys">
         <span><b>ZQSD/WASD</b>se déplacer</span><span><b>Souris</b>caméra</span><span><b>Clic G</b>tirer</span><span><b>Clic D</b>viser</span>
         <span><b>Maj</b>sprint</span><span><b>Espace</b>sauter / frein à main</span><span><b>F</b>voiture (voler)</span><span><b>R</b>recharger</span>
-        <span><b>1-5 / Molette</b>armes</span><span><b>H</b>klaxon</span><span><b>G</b>sirène (police)</span><span><b>Échap</b>pause</span>
+        <span><b>1-0 / Molette</b>armes</span><span><b>H</b>klaxon</span><span><b>G</b>sirène (police)</span><span><b>Échap</b>pause</span>
         <span><b>Tab</b>scores (multi)</span><span><b>T</b>chat</span><span><b>M</b>carte</span>
       </div>
       <div class="warn">Jeu fictif, violence réaliste. Déconseillé aux moins de 18 ans.</div>`;
@@ -265,7 +293,7 @@ export class HUD {
             <span><b>ZQSD / WASD</b>se déplacer</span><span><b>Clic G / D</b>tirer / viser</span>
             <span><b>Maj</b>sprint</span><span><b>Espace</b>sauter, frein à main</span>
             <span><b>F</b>voiture</span><span><b>R</b>recharger</span>
-            <span><b>1-5 / Molette</b>armes</span><span><b>H / G</b>klaxon / sirène</span>
+            <span><b>1-0 / Molette</b>armes</span><span><b>H / G</b>klaxon / sirène</span>
             <span><b>Tab</b>scores</span><span><b>T</b>chat</span>
             <span><b>M</b>carte</span><span><b>Échap</b>pause</span>
           </div>
@@ -751,9 +779,11 @@ export class HUD {
     const k = pl.weapon;
     if (k !== L.w) {
       this.wName.textContent = WEAPONS[k].name;
+      this.wIcon.innerHTML = WEAPON_ICONS[k] ?? '';
       L.w = k;
     }
-    const ammo = k === 0 ? '' : `${pl.clip[k]}<small> / ${pl.ammo[k]}</small>`;
+    // melee: nothing to count; throwables: how many are left in total
+    const ammo = isMelee(k) ? '' : isThrowable(k) ? `×${pl.clip[k] + pl.ammo[k]}` : `${pl.clip[k]}<small> / ${pl.ammo[k]}</small>`;
     if (ammo !== L.ammo) this.wAmmo.innerHTML = L.ammo = ammo;
     this.wRel.textContent = pl.reloadT > 0 ? 'RECHARGE' : '';
     // stars
@@ -799,8 +829,14 @@ export class HUD {
       L.speed = kmh;
     }
     // crosshair
-    const showX = !pl.dead && !pl.busted && pl.weapon > 0 && (pl.aiming || pl.inCar !== null || pl.aimT > 0);
-    this.cross.style.opacity = showX ? '1' : pl.dead || pl.busted ? '0' : '0.35';
+    // sniper scope: overlay once the zoom has mostly settled, its own reticle replaces the crosshair
+    const sc = pl.scoped && pl.fov < 24;
+    if (sc !== this.scopeOn) {
+      this.scope.style.opacity = sc ? '1' : '0';
+      this.scopeOn = sc;
+    }
+    const showX = !sc && !pl.dead && !pl.busted && !isMelee(pl.weapon) && (pl.aiming || pl.inCar !== null || pl.aimT > 0);
+    this.cross.style.opacity = showX ? '1' : sc || pl.dead || pl.busted ? '0' : '0.35';
     const spread = pl.aiming ? 5 : pl.inCar ? 14 : 10 + clamp(pl.speed, 0, 7) * 1.5;
     const cs = this.cross.children as HTMLCollectionOf<HTMLElement>;
     cs[1].style.left = `${-spread - 9}px`;

@@ -156,6 +156,9 @@ export class Sync {
       if (h.dead) f |= 4;
       if (h.aim > 0.5) f |= 8;
       f |= (h.weapon & 7) << 4;
+      f |= ((h.weapon >> 3) & 1) << 12;
+      f |= (p.outfit & 7) << 13;
+      if (h.sit) f |= h.rest ? 0x30000 : 0x10000;
       if (h.cower > 0.5) f |= 128;
       f |= (p.shots & 15) << 8;
       P.push([p.nk, r1(p.x), r2(h.y), r1(p.z), r2(h.yaw), r1(h.speed), Math.max(0, Math.round(p.hp)), f, p.seed, r2(h.aimPitch)]);
@@ -206,7 +209,7 @@ export class Sync {
             this.ignore.set(k, now);
             continue;
           }
-          const p = g.peds.spawn(ROLES[f & 3] ?? 'civ', x, z, seed | 0 || 1);
+          const p = g.peds.spawn(ROLES[f & 3] ?? 'civ', x, z, seed | 0 || 1, (f >> 13) & 7);
           if (!p) continue;
           p.proxy = owner;
           p.nk = k;
@@ -265,7 +268,7 @@ export class Sync {
         if (f & 8 && !v.onFire && !v.exploded) {
           v.onFire = true;
           v.fireT = 1e9; // the owner says when it blows
-        }
+        } else if (!(f & 8) && v.onFire && !v.exploded) v.onFire = false; // put out by the firemen
         if (exploded && !v.exploded) {
           v.x = x;
           v.z = z;
@@ -536,8 +539,10 @@ export class Sync {
       h.aimPitch = lerp(a.ap, b.ap, t);
       const f = a.f;
       h.aim = f & 8 ? 1 : 0;
-      h.weapon = ((f >> 4) & 7) as WeaponKind;
+      h.weapon = (((f >> 4) & 7) | (((f >> 12) & 1) << 3)) as WeaponKind;
       h.cower = f & 128 ? 1 : 0;
+      h.sit = (f & 0x10000) !== 0;
+      h.rest = (f & 0x20000) !== 0;
       p.lastX = h.x;
       p.lastZ = h.z;
       const shots = (f >> 8) & 15;

@@ -43,25 +43,31 @@ Conduis, vole des voitures, braque la banque, sème la police, seul ou à plusie
 
 Paris en monde ouvert, sur environ 2 km × 1,8 km : la Seine et ses quais, la tour Eiffel, le Champ-de-Mars, le Trocadéro, l'Étoile et l'Arc de Triomphe, les Champs-Élysées, la Concorde, les Tuileries, le Louvre et sa pyramide. Les rues portent leurs vrais noms, et les quartiers s'affichent quand on les traverse.
 
-- **Conduite :** citadines, berlines, taxis, sportives, fourgons et voitures de police. On vole n'importe quelle voiture (touche F), on en éjecte le conducteur, et on allume la sirène des voitures de police.
-- **Combat :** poings, pistolet, Uzi, fusil à pompe et lance-roquettes. Les voitures brûlent, explosent et laissent une épave.
-- **Police :** de 1 à 5 étoiles. Les flics arrivent à pied puis en voiture, et l'hélicoptère se joint à la poursuite à partir de 4 étoiles. Plus tu as d'étoiles, plus ils visent juste.
-- **Une ville vivante :** des passants qui marchent, fuient et paniquent, et une circulation qui respecte les feux.
+- **Conduite :** citadines, berlines, taxis, sportives, supercars, pick-up, motos, bus, fourgons, voitures de police, ambulances et camions de pompiers. On vole n'importe quel véhicule (touche F), on en éjecte le conducteur, et on allume la sirène des véhicules d'urgence (G).
+- **Combat :** poings, batte, pistolet, Uzi, fusil à pompe, fusil d'assaut, fusil de précision, lance-roquettes, grenades et cocktails Molotov. Les voitures brûlent, explosent et laissent une épave, et le Molotov met le feu au sol.
+- **Police :** de 1 à 5 étoiles. Les voitures de police trouvent leur chemin dans les rues, s'arrêtent près de toi et déposent leurs agents, qui se mettent à couvert, tirent en rafales et te cherchent autour de ta dernière position connue. À 3 étoiles, barrages en travers de la route. À 4 étoiles, le van du SWAT et l'hélicoptère.
+- **Secours :** les ambulances viennent réanimer les victimes et les pompiers éteignent les voitures et les feux. Au volant d'une ambulance volée, E près d'un corps le réanime (+100 €).
+- **Une ville vivante :** des passants qui marchent, joggent, s'assoient sur les bancs et aux terrasses des cafés, des pigeons qui s'envolent quand on approche, et une circulation qui respecte les feux.
+
+### Date : une vie de famille
+
+Aborde un passant dans la rue (E), réussis la conversation, puis enchaîne les rendez-vous, les cadeaux (fleurs, chocolats, bijou), l'emménagement dans ton appartement, la demande en mariage et jusqu'à trois enfants. Ta moitié et tes enfants t'attendent à la maison, et tes potes les voient aussi en multijoueur. **P** ouvre le téléphone pour les appeler. La famille est sauvegardée dans le navigateur.
 
 ### Braquages
 
 <img src="docs/screenshots/braquage.jpg" alt="Braquage d'une supérette : le vendeur lève les mains" width="100%">
 
-Sept lieux où l'on peut entrer, chacun avec sa propre pièce meublée :
+Huit lieux où l'on peut entrer, chacun avec sa propre pièce meublée :
 
 | Lieu | Ce qu'on y fait |
 | --- | --- |
-| 🟢 **Appartement** | Se soigner et **sauvegarder** (argent et armes) en dormant. Impossible tant que la police te cherche. |
+| 🟢 **Appartement** | Se soigner et **sauvegarder** (argent et armes) en dormant. Impossible tant que la police te cherche. La porte se ferme (E), mais la police finit par l'enfoncer. |
 | 🟠 **Supérettes** (×2) | Braquer le vendeur en le gardant en joue : 600 à 2 000 €, 2 étoiles. |
 | 🔴 **Tabac** | Pareil, avec un autre décor. |
 | 🟣 **Bijouterie** | Un butin plus gros : 3 000 à 6 000 €. |
 | 🟡 **Banque de Paris** | **Le gros coup :** l'alarme se déclenche, le coffre s'ouvre au bout de 40 s, et les sacs de billets rapportent plus de 20 000 €. Attends-toi à 4 étoiles en sortant. |
 | ⚫ **Armurerie** | Acheter armes et munitions. |
+| 🎰 **Casino Lumière** | Machines à sous, roulette et blackjack, avec croupiers. La maison gagne toujours un peu. |
 
 Une boutique braquée ferme ensuite pendant 3 minutes. En multijoueur, tes potes présents dans la banque participent au braquage.
 
@@ -77,7 +83,7 @@ Jusqu'à **16 joueurs par salon**, sans compte ni installation : tout le monde o
 
 <img src="docs/screenshots/carte.jpg" alt="La grande carte de Paris" width="100%">
 
-**M** ouvre la carte de tout Paris : zoom à la molette, déplacement en glissant, et un clic pose une destination. La légende indique les hôpitaux, les commissariats et les sept lieux.
+**M** ouvre la carte de tout Paris : zoom à la molette, déplacement en glissant, et un clic pose une destination. La légende indique les hôpitaux, les commissariats et les huit lieux.
 
 ## Commandes
 
@@ -86,9 +92,10 @@ Jusqu'à **16 joueurs par salon**, sans compte ni installation : tout le monde o
 | `ZQSD` / `WASD` | Se déplacer / conduire | `Souris` | Caméra |
 | `Maj` | Sprint | `Espace` | Sauter / frein à main |
 | `Clic gauche` | Tirer | `Clic droit` | Viser (et braquer) |
-| `1`–`5` / `Molette` | Changer d'arme | `R` | Recharger |
-| `F` | Monter / voler une voiture | `G` | Sirène (voiture de police) |
-| `H` | Klaxon | `E` | Interagir (lit, armurerie, sacs) |
+| `1`–`9`, `0` / `Molette` | Changer d'arme | `R` | Recharger |
+| `F` | Monter / voler un véhicule | `G` | Sirène (véhicule d'urgence) |
+| `H` | Klaxon | `E` | Interagir (lit, porte, armurerie, casino, sacs, aborder quelqu'un) |
+| `P` | Téléphone (Date) | | |
 | `M` | Grande carte | `T` | Chat (`/btw` = menu admin) |
 | `Tab` | Scores (multi) | `Échap` | Pause |
 

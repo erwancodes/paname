@@ -470,6 +470,26 @@ export class FX {
     this.add.emit(x + rand(-0.3, 0.3), y, z + rand(-0.3, 0.3), rand(-0.3, 0.3), rand(1.5, 3.5), rand(-0.3, 0.3), rand(0.35, 0.8), size * rand(0.7, 1.3), -0.6 * size, 2.6, 1.3, 0.4, 0.85, 1.5, 0.25, 0.02, -1, 1);
   }
 
+  /** Burn mark on a flat surface at height y (Molotov fire). */
+  scorchMark(x: number, y: number, z: number, size: number) {
+    if (y > -1) this.scorch.add(x, y + 0.004, z, 0, 1, 0, size);
+  }
+  /** Burst of flames + glass when a bottle shatters. */
+  molotovBurst(x: number, y: number, z: number) {
+    this.flash(x, y + 0.8, z, 60, 0.5, 0xff8a30, 16);
+    for (let i = 0; i < 26; i++) {
+      const a = rand(0, 6.28),
+        s = rand(1, 4.5);
+      this.add.emit(x, y + 0.2, z, Math.cos(a) * s, rand(1.5, 5), Math.sin(a) * s, rand(0.35, 0.8), rand(0.5, 1.1), -0.4, 2.8, 1.4, 0.4, 0.9, 1.5, 0.25, 0.02, -1, 1.2);
+    }
+    // glass shards
+    for (let i = 0; i < 10; i++) {
+      const a = rand(0, 6.28),
+        s = rand(2, 5);
+      this.blood.emit(x, y + 0.1, z, Math.cos(a) * s, rand(1, 4), Math.sin(a) * s, rand(0.4, 0.8), rand(0.03, 0.06), 0, 0.3, 0.55, 0.35, 1, 0.3, 0.55, 0.35, 12, 0.5, true);
+    }
+  }
+
   explosion(x: number, y: number, z: number, size = 1) {
     this.flash(x, y + 1.5, z, 260 * size, 0.6, 0xff9a40, 60 * size);
     // fireball

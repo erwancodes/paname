@@ -9,9 +9,11 @@ import { groundY, inWater, RIVER } from '../world/layout';
 import { clamp, damp, lerp, rand, Rng } from '../util';
 import type { FX } from './fx';
 import type { AudioSystem, LoopSound } from '../audio';
+import { buildCarModel, PROCEDURAL_KINDS } from './carmodels';
 
-export type CarKind = 'hatch' | 'sedan' | 'taxi' | 'police' | 'sport' | 'van';
-export const CAR_KINDS: CarKind[] = ['hatch', 'sedan', 'taxi', 'police', 'sport', 'van'];
+export type CarKind = 'hatch' | 'sedan' | 'taxi' | 'police' | 'sport' | 'van' | 'ambulance' | 'firetruck' | 'bus' | 'moto' | 'supercar' | 'pickup';
+/** Index = network id: only ever append. */
+export const CAR_KINDS: CarKind[] = ['hatch', 'sedan', 'taxi', 'police', 'sport', 'van', 'ambulance', 'firetruck', 'bus', 'moto', 'supercar', 'pickup'];
 
 export interface CarSpec {
   zF: number; // front bumper (local z)
@@ -28,15 +30,61 @@ export interface CarSpec {
   steerMax: number;
   engine: 'car' | 'van' | 'sport';
   price: number;
+  /** emergency light bar (Siren_L / Siren_R nodes), toggled by Vehicle.siren */
+  siren?: boolean;
 }
 export const SPECS: Record<CarKind, CarSpec> = {
   hatch: { zF: 2.1, zB: -1.99, halfW: 1.08, height: 1.48, wb: 2.58, wheelR: 0.31, mass: 1100, accel: 7, maxSpeed: 46, brake: 12, grip: 7.5, steerMax: 0.62, engine: 'car', price: 900 },
   sedan: { zF: 2.32, zB: -2.42, halfW: 1.12, height: 1.49, wb: 2.78, wheelR: 0.32, mass: 1450, accel: 7.5, maxSpeed: 52, brake: 12, grip: 7, steerMax: 0.58, engine: 'car', price: 1500 },
   taxi: { zF: 2.32, zB: -2.42, halfW: 1.12, height: 1.64, wb: 2.78, wheelR: 0.32, mass: 1450, accel: 7.5, maxSpeed: 52, brake: 12, grip: 7, steerMax: 0.58, engine: 'car', price: 1300 },
-  police: { zF: 2.32, zB: -2.42, halfW: 1.12, height: 1.63, wb: 2.78, wheelR: 0.32, mass: 1550, accel: 9.5, maxSpeed: 60, brake: 13, grip: 7.8, steerMax: 0.6, engine: 'car', price: 2500 },
+  police: { zF: 2.32, zB: -2.42, halfW: 1.12, height: 1.63, wb: 2.78, wheelR: 0.32, mass: 1550, accel: 9.5, maxSpeed: 60, brake: 13, grip: 7.8, steerMax: 0.6, engine: 'car', price: 2500, siren: true },
   sport: { zF: 2.26, zB: -2.23, halfW: 1.1, height: 1.2, wb: 2.6, wheelR: 0.34, mass: 1350, accel: 12.5, maxSpeed: 74, brake: 15, grip: 8.5, steerMax: 0.55, engine: 'sport', price: 6000 },
   van: { zF: 2.66, zB: -2.68, halfW: 1.3, height: 2.45, wb: 3.4, wheelR: 0.34, mass: 2300, accel: 5, maxSpeed: 38, brake: 10, grip: 6, steerMax: 0.55, engine: 'van', price: 1100 },
+  // procedural models (carmodels.ts)
+  ambulance: { zF: 2.7, zB: -2.75, halfW: 1.15, height: 2.6, wb: 3.5, wheelR: 0.36, mass: 2600, accel: 6.5, maxSpeed: 44, brake: 11, grip: 6.2, steerMax: 0.55, engine: 'van', price: 2000, siren: true },
+  firetruck: { zF: 3.6, zB: -3.6, halfW: 1.3, height: 3.0, wb: 4.6, wheelR: 0.5, mass: 9000, accel: 4.5, maxSpeed: 36, brake: 9, grip: 5.5, steerMax: 0.5, engine: 'van', price: 3000, siren: true },
+  // shorter physics wheelbase than the model (5 m) so it still turns at Paris junctions
+  bus: { zF: 5.25, zB: -5.25, halfW: 1.28, height: 3.1, wb: 4.8, wheelR: 0.48, mass: 11000, accel: 3.6, maxSpeed: 30, brake: 8, grip: 5.2, steerMax: 0.6, engine: 'van', price: 1500 },
+  moto: { zF: 1.05, zB: -1.05, halfW: 0.42, height: 1.3, wb: 1.45, wheelR: 0.32, mass: 260, accel: 13, maxSpeed: 62, brake: 14, grip: 9, steerMax: 0.7, engine: 'sport', price: 2500 },
+  supercar: { zF: 2.3, zB: -2.3, halfW: 1.12, height: 1.1, wb: 2.7, wheelR: 0.35, mass: 1400, accel: 15, maxSpeed: 88, brake: 17, grip: 9, steerMax: 0.52, engine: 'sport', price: 15000 },
+  pickup: { zF: 2.75, zB: -2.75, halfW: 1.15, height: 1.85, wb: 3.3, wheelR: 0.38, mass: 2100, accel: 7, maxSpeed: 46, brake: 11, grip: 6.5, steerMax: 0.56, engine: 'car', price: 1800 },
 };
+
+// Traffic mix (weights): no emergency kinds, buses rare.
+const TRAFFIC_MOVING: [CarKind, number][] = [
+  ['hatch', 26],
+  ['sedan', 24],
+  ['taxi', 14],
+  ['van', 10],
+  ['pickup', 8],
+  ['moto', 8],
+  ['sport', 5],
+  ['bus', 2.5],
+  ['supercar', 1.5],
+];
+const TRAFFIC_PARKED: [CarKind, number][] = [
+  ['hatch', 33],
+  ['sedan', 28],
+  ['van', 10],
+  ['pickup', 9],
+  ['taxi', 8],
+  ['moto', 7],
+  ['sport', 4],
+  ['supercar', 1],
+];
+const sumW = (t: [CarKind, number][]) => t.reduce((a, e) => a + e[1], 0);
+const TRAFFIC_SUM = [sumW(TRAFFIC_MOVING), sumW(TRAFFIC_PARKED)];
+
+/** Random civilian kind for traffic (moving) or kerbside parking. */
+export function pickTrafficKind(parked: boolean): CarKind {
+  const t = parked ? TRAFFIC_PARKED : TRAFFIC_MOVING;
+  let r = Math.random() * TRAFFIC_SUM[parked ? 1 : 0];
+  for (const [k, w] of t) {
+    r -= w;
+    if (r < 0) return k;
+  }
+  return 'hatch';
+}
 
 // ------------------------------------------------------------------------------------------------
 // Shared materials
@@ -62,6 +110,9 @@ let mats: {
   taxiSign: THREE.MeshStandardMaterial;
   burnt: THREE.MeshStandardMaterial;
   plates: THREE.MeshStandardMaterial[];
+  ambulanceBody: THREE.MeshPhysicalMaterial;
+  fireBody: THREE.MeshPhysicalMaterial;
+  busBody: THREE.MeshPhysicalMaterial;
 };
 
 function makeMats() {
@@ -96,6 +147,9 @@ function makeMats() {
     taxiSign: new THREE.MeshStandardMaterial({ color: 0xf0f0f0, emissive: 0x30ff60, emissiveIntensity: 0.4, roughness: 0.3 }),
     burnt: new THREE.MeshStandardMaterial({ color: 0x0d0c0b, metalness: 0.3, roughness: 0.95 }),
     plates,
+    ambulanceBody: paint(0xf4f4f2, 0.1),
+    fireBody: paint(0xb01010, 0.3),
+    busBody: paint(0xe9ece8, 0.12),
   };
 }
 
@@ -113,9 +167,9 @@ export async function loadCars() {
   const loader = new GLTFLoader();
   await Promise.all(
     CAR_KINDS.map(async (k) => {
-      const g = await loader.loadAsync(`/models/car_${k}.glb`);
-      templates.set(k, g.scene);
-      lodGeos.set(k, buildLod(k, g.scene));
+      const scene = PROCEDURAL_KINDS.includes(k) ? buildCarModel(k, SPECS[k]) : (await loader.loadAsync(`/models/car_${k}.glb`)).scene;
+      templates.set(k, scene);
+      lodGeos.set(k, buildLod(k, scene));
     }),
   );
 }
@@ -128,7 +182,7 @@ function buildLod(kind: CarKind, tpl: THREE.Object3D) {
   const parts: THREE.BufferGeometry[] = [];
   tpl.traverse((o) => {
     const m = o as THREE.Mesh;
-    if (!m.isMesh) return;
+    if (!m.isMesh || m.userData.noLod) return;
     const src = m.material as THREE.MeshStandardMaterial;
     if (src.name === 'Interior' || src.name === 'Chrome') return;
     const g0 = m.geometry;
@@ -225,6 +279,12 @@ export class Vehicle {
   private glassMeshes: THREE.Mesh[] = [];
   private sirenL: THREE.Mesh[] = [];
   private sirenR: THREE.Mesh[] = [];
+  /** moto: rider model (visible while someone rides it) */
+  private rider: THREE.Object3D | null = null;
+  /** two-wheeler: leans into turns instead of rolling out */
+  readonly moto: boolean;
+  /** collision circle centres along the car (local z), radius spec.halfW */
+  readonly circ: number[] = [];
   paint: THREE.Material;
   /** paint slot (for multiplayer replicas), -1 = fixed livery */
   paintIdx = -1;
@@ -301,17 +361,38 @@ export class Vehicle {
     this.mass = this.spec.mass;
     const L = this.spec.zF - this.spec.zB;
     this.inertia = (this.mass * (L * L + 4 * this.spec.halfW * this.spec.halfW)) / 12;
+    this.moto = kind === 'moto';
+    {
+      // circles every ~1.6 halfW so long vehicles (bus) have no gaps; 3 for ordinary cars
+      const mid = (this.spec.zF + this.spec.zB) / 2;
+      const off = L / 2 - this.spec.halfW;
+      const n = Math.max(3, Math.ceil((2 * off) / (1.6 * this.spec.halfW)) + 1);
+      for (let i = 0; i < n; i++) this.circ.push(mid - off + (2 * off * i) / (n - 1));
+    }
     const pick = (n: number) => (paintIdx >= 0 ? paintIdx % n : Math.floor(Math.random() * n));
-    if (kind === 'sport') this.paintIdx = pick(mats.sport.length);
-    else if (kind !== 'police' && kind !== 'taxi') this.paintIdx = pick(mats.paints.length);
-    this.paint = kind === 'police' ? mats.policeBody : kind === 'taxi' ? mats.taxi : kind === 'sport' ? mats.sport[this.paintIdx] : mats.paints[this.paintIdx];
+    const fixed =
+      kind === 'police'
+        ? mats.policeBody
+        : kind === 'taxi'
+          ? mats.taxi
+          : kind === 'ambulance'
+            ? mats.ambulanceBody
+            : kind === 'firetruck'
+              ? mats.fireBody
+              : kind === 'bus'
+                ? mats.busBody
+                : null;
+    const sporty = kind === 'sport' || kind === 'supercar' || kind === 'moto';
+    if (!fixed) this.paintIdx = pick(sporty ? mats.sport.length : mats.paints.length);
+    this.paint = fixed ?? (sporty ? mats.sport[this.paintIdx] : mats.paints[this.paintIdx]);
     const plateMat = mats.plates[Math.floor(Math.random() * mats.plates.length)];
     const clone = tpl.clone(true);
     this.root.add(this.body);
     for (const child of [...clone.children]) {
       const isWheel = child.name.startsWith('Wheel_');
       if (isWheel) {
-        child.rotation.order = 'YXZ';
+        // moto: lean applied last (outermost), around the forward axis
+        child.rotation.order = this.moto ? 'ZYX' : 'YXZ';
         this.wheels.push(child);
         this.wheelBase.push(child.position.clone());
         this.root.add(child);
@@ -333,7 +414,7 @@ export class Vehicle {
         if (old.name === 'Taillight') this.tailMeshes.push(m);
         if (old.name === 'Glass') this.glassMeshes.push(m);
         if (old.name === 'Interior' || old.name === 'Chrome') this.detail.push(m);
-        if (siren && kind === 'police') siren.push(m);
+        if (siren && this.spec.siren) siren.push(m);
         m.castShadow = false;
         m.receiveShadow = false;
         this.meshes.push(m);
@@ -347,7 +428,9 @@ export class Vehicle {
     this.shadowProxy.layers.set(SHADOW_LAYER);
     this.shadowProxy.visible = false;
     this.body.add(this.shadowProxy);
-    if (kind !== 'police') {
+    this.rider = this.body.getObjectByName('Rider') ?? null;
+    if (this.moto) this.roll = -0.12; // on its side stand
+    if (!this.spec.siren) {
       this.lod = new THREE.Mesh(lg, lodMat(this.paint));
       this.lod.visible = false;
       this.body.add(this.lod);
@@ -600,7 +683,12 @@ export class Vehicle {
     // visual body motion
     const latAcc = vF * this.w;
     this.pitch = damp(this.pitch, clamp(-accF * 0.006, -0.06, 0.06), 6, dt);
-    this.roll = damp(this.roll, clamp(latAcc * 0.0055, -0.07, 0.07), 6, dt);
+    if (this.moto) {
+      // lean into the turn; lies down when wrecked, side stand when parked
+      const idle = this.driver === 'none' || this.driver === 'parked';
+      const tgt = this.dead ? 1.35 : idle && Math.abs(vF) < 0.5 ? -0.12 : clamp(-Math.atan(latAcc / 9.81) * 0.9, -0.75, 0.75);
+      this.roll = damp(this.roll, tgt, 7, dt);
+    } else this.roll = damp(this.roll, clamp(latAcc * 0.0055, -0.07, 0.07), 6, dt);
     this.bounceV += (-this.bounce * 140 - this.bounceV * 9) * dt;
     this.bounce += this.bounceV * dt;
     this.wheelSpin += (vF / sp.wheelR) * dt;
@@ -612,6 +700,11 @@ export class Vehicle {
   /** Replica of another player's car: the pose comes from the network, only visuals run here. */
   remoteStep(dt: number) {
     this.wheelSpin += (this.speed / this.spec.wheelR) * dt;
+    if (this.moto) {
+      const sp = this.speed;
+      const tgt = this.dead ? 1.35 : this.ptype === 1 || this.ptype === 3 ? -0.12 : clamp(Math.atan((sp * sp * Math.tan(this.steer)) / this.spec.wb / 9.81) * 0.9, -0.75, 0.75);
+      this.roll = damp(this.roll, tgt, 7, dt);
+    }
     this.hornPressed = this.horn && !this.hornWas;
     this.hornWas = this.horn;
   }
@@ -651,13 +744,17 @@ export class Vehicle {
       const b = this.wheelBase[i];
       wh.rotation.x = this.wheelSpin;
       wh.rotation.y = i < 2 ? -this.steer : 0;
-      if (this.flip > 0.01) {
-        // wheels follow the body when flipped
-        const cf = Math.cos(this.flip),
-          sf = Math.sin(this.flip);
+      const tilt = this.moto ? this.flip + this.roll : this.flip;
+      if (Math.abs(tilt) > 0.01) {
+        // wheels follow the body when flipped (and when a moto leans)
+        const cf = Math.cos(tilt),
+          sf = Math.sin(tilt);
         wh.position.set(b.x * cf - (b.y - 0.0) * sf, b.x * sf + b.y * cf, b.z);
-        wh.rotation.z = this.flip;
-      } else wh.position.copy(b);
+        wh.rotation.z = tilt;
+      } else {
+        wh.position.copy(b);
+        wh.rotation.z = 0;
+      }
     }
     // LOD
     const wantShadow = camDist < 75;
@@ -684,7 +781,11 @@ export class Vehicle {
     // brake lights
     const tm = this.braking && !this.exploded ? mats.tailBrake : mats.tail;
     if (this.tailMeshes.length && this.tailMeshes[0].material !== tm) for (const m of this.tailMeshes) m.material = tm;
-    if (this.kind === 'police' && !this.exploded) {
+    if (this.rider) {
+      const ridden = this.driver === 'remote' ? this.ptype !== 1 && this.ptype !== 3 : this.driver !== 'none' && this.driver !== 'parked';
+      this.rider.visible = ridden && !this.exploded && !this.lodOn;
+    }
+    if (this.spec.siren && !this.exploded) {
       const a = this.siren ? mats.sirenA : mats.sirenOff,
         b = this.siren ? mats.sirenB : mats.sirenOff;
       for (const m of this.sirenL) m.material = a;
@@ -882,11 +983,10 @@ export class Vehicles {
   }
 
   private collideStatic(v: Vehicle) {
-    const [mid, off] = v.circles();
     const r = v.spec.halfW;
     const s = Math.sin(v.h),
       c = Math.cos(v.h);
-    for (const o of [mid - off, mid, mid + off]) {
+    for (const o of v.circ) {
       const ox = s * o,
         oz = c * o;
       this.p.x = v.x + ox;
@@ -948,8 +1048,6 @@ export class Vehicles {
   }
 
   private collidePair(a: Vehicle, b: Vehicle) {
-    const [ma, oa] = a.circles();
-    const [mb, ob] = b.circles();
     const sa = Math.sin(a.h),
       ca = Math.cos(a.h),
       sb = Math.sin(b.h),
@@ -961,8 +1059,8 @@ export class Vehicles {
       bbz = 0,
       bnx = 0,
       bnz = 0;
-    for (const ka of [ma - oa, ma, ma + oa])
-      for (const kb of [mb - ob, mb, mb + ob]) {
+    for (const ka of a.circ)
+      for (const kb of b.circ) {
         const ax = a.x + sa * ka,
           az = a.z + ca * ka;
         const bx = b.x + sb * kb,

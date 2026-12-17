@@ -1,4 +1,4 @@
-// Enterable places (apartment, shops, bank, gun shop): which building each one sits in, and its room frame.
+// Enterable places (apartment, shops, bank, gun shop, casino): which building each one sits in, and its room frame.
 // Shared by the world build (interiors.ts: meshes + colliders) and the game (heists.ts: clerks, robberies).
 //
 // Local frame of a place: origin o = midpoint of the lot's street edge, U = edge direction, F = into the building.
@@ -7,7 +7,7 @@
 import { LOTS, type Lot, edgeNormal } from './lots';
 import { SIDEWALK_Y } from './layout';
 
-export type PlaceKind = 'apt' | 'shop' | 'tabac' | 'bijou' | 'bank' | 'gun';
+export type PlaceKind = 'apt' | 'shop' | 'tabac' | 'bijou' | 'bank' | 'gun' | 'casino';
 
 export interface Anchor {
   u: number;
@@ -18,6 +18,14 @@ export interface ClerkSpot extends Anchor {
   weapon: number;
   /** bank guard: stands in the lobby, turns hostile when the heist starts */
   guard?: boolean;
+}
+export type GameKind = 'slots' | 'roulette' | 'blackjack';
+/** casino: a spot where the player presses E to play (r = reach) */
+export interface GameSpot extends Anchor {
+  g: GameKind;
+  r: number;
+  /** index in `clerks` of the croupier running this game (-1 = none: slot machine) */
+  c: number;
 }
 
 export interface Place {
@@ -52,6 +60,8 @@ export interface Place {
   loot: Anchor;
   /** bank only: vault wall band and door gap (local coords) */
   vault: { d0: number; d1: number; u0: number; u1: number } | null;
+  /** casino only: game tables and slot machines */
+  games?: GameSpot[];
 }
 
 export const ROOM_H = 4.0;
@@ -79,10 +89,17 @@ const DEFS: Def[] = [
   { kind: 'bijou', name: 'Bijouterie', sign: 'BIJOUTERIE', color: '#9b59d0', icon: 'B', x: 1, z: -342, W: 8, D: 8 },
   { kind: 'bank', name: 'Banque', sign: 'BANQUE DE PARIS', color: '#d4a72c', icon: '€', x: 553, z: -318, W: 12, D: 13 },
   { kind: 'gun', name: 'Armurerie', sign: 'ARMURERIE', color: '#5d6d7e', icon: 'G', x: -648, z: 558, W: 8, D: 8 },
+  // keep new places last: the indices above are used by saves and the network
+  { kind: 'casino', name: 'Casino Lumière', sign: 'CASINO LUMIÈRE', color: '#d4a72c', icon: '♠', x: -298.1, z: -69.0, W: 16, D: 14 },
 ];
 
+/** Casino slot machines: one row along each side wall (local d of each machine centre). */
+export const SLOT_D = [3.2, 4.3, 5.4, 6.5, 7.6, 8.7];
+/** Slot cabinets are 0.8 m deep against the side walls; players stand SLOT_STAND from the wall. */
+export const SLOT_STAND = 1.45;
+
 /** Room layout anchors per kind (local u,d). Interiors and heists must agree on these. */
-function anchors(kind: PlaceKind): Pick<Place, 'clerks' | 'interact' | 'loot' | 'vault' | 'door'> {
+function anchors(kind: PlaceKind): Pick<Place, 'clerks' | 'interact' | 'loot' | 'vault' | 'door' | 'games'> {
   switch (kind) {
     case 'apt':
       // bed in the back-left corner; press E standing beside it
@@ -110,6 +127,33 @@ function anchors(kind: PlaceKind): Pick<Place, 'clerks' | 'interact' | 'loot' | 
         vault: { d0: 10.6, d1: 11.0, u0: -1, u1: 1 },
         door: 1.0,
       };
+    case 'casino': {
+      // 16 x 14 hall: roulette table u -5.2..-0.8 and blackjack table u 0.8..5.2 (d 5..6.9), croupiers behind;
+      // slot machines along both side walls (SLOT_D); bar u -7.7..-2.6 and cashier cage u 2.6..7.7 at the back
+      const W = 16;
+      const games: GameSpot[] = [
+        { g: 'roulette', u: -3, d: 4.1, r: 1.5, c: 0 },
+        { g: 'blackjack', u: 3, d: 4.1, r: 1.5, c: 1 },
+      ];
+      for (const d of SLOT_D) {
+        games.push({ g: 'slots', u: -W / 2 + SLOT_STAND, d, r: 0.75, c: -1 });
+        if (d < 8) games.push({ g: 'slots', u: W / 2 - SLOT_STAND, d, r: 0.75, c: -1 });
+      }
+      return {
+        clerks: [
+          { u: -3, d: 7.7, weapon: 0 },
+          { u: 3, d: 7.7, weapon: 0 },
+          { u: 5.2, d: 12.9, weapon: 0 },
+          { u: -5.2, d: 12.9, weapon: 0 },
+          { u: -2.2, d: 2.2, weapon: 1, guard: true },
+        ],
+        interact: null,
+        loot: { u: 5.2, d: 11 },
+        vault: null,
+        door: 1.2,
+        games,
+      };
+    }
   }
 }
 

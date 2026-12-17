@@ -32,6 +32,12 @@ const CARS: [CarKind, string][] = [
   ['van', 'Fourgon'],
   ['sedan', 'Berline'],
   ['hatch', 'Citadine'],
+  ['ambulance', 'Ambulance'],
+  ['firetruck', 'Pompiers'],
+  ['bus', 'Bus'],
+  ['moto', 'Moto'],
+  ['supercar', 'Supercar'],
+  ['pickup', 'Pick-up'],
 ];
 
 interface Spot {
@@ -294,7 +300,7 @@ export class Admin {
     pl.swimming = false;
     pl.camYaw = v.h;
     if (g.audio.ready) g.audio.doorOpen({ x: v.x, y: v.y + 1, z: v.z });
-    if (v.kind === 'police') g.hud.note('Voiture de police — sirène : touche G');
+    if (v.spec.siren) g.hud.note('Sirène : touche G');
   }
 
   private repair() {

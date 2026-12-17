@@ -8,7 +8,7 @@
  */
 
 export type Vec3 = { x: number; y: number; z: number };
-export type GunKind = 'pistol' | 'smg' | 'shotgun' | 'rocket';
+export type GunKind = 'pistol' | 'smg' | 'shotgun' | 'rocket' | 'rifle' | 'sniper';
 export type ImpactKind = 'flesh' | 'metal' | 'concrete' | 'glass' | 'water';
 
 export interface EngineSound {
@@ -401,6 +401,8 @@ const GUNS = {
   pistol: { lvl: 1, wet: 0.35, hp: 2600, ck: 0.9, ckd: 0.016, bf: 1100, q: 0.9, bd: 1, bdd: 0.1, bm: 0.55, t0: 170, t1: 48, td: 0.11, th: 0.9 },
   smg: { lvl: 1, wet: 0.25, hp: 3300, ck: 0.8, ckd: 0.011, bf: 1700, q: 1.1, bd: 0.85, bdd: 0.065, bm: 0.35, t0: 210, t1: 70, td: 0.07, th: 0.6 },
   shotgun: { lvl: 1.25, wet: 0.5, hp: 1800, ck: 1, ckd: 0.024, bf: 750, q: 0.6, bd: 1.2, bdd: 0.22, bm: 1, t0: 130, t1: 36, td: 0.22, th: 1.3 },
+  rifle: { lvl: 1.1, wet: 0.35, hp: 2900, ck: 1, ckd: 0.014, bf: 1300, q: 1, bd: 1, bdd: 0.09, bm: 0.6, t0: 190, t1: 55, td: 0.1, th: 0.85 },
+  sniper: { lvl: 1.4, wet: 0.75, hp: 2200, ck: 1.2, ckd: 0.03, bf: 900, q: 0.7, bd: 1.3, bdd: 0.26, bm: 1.1, t0: 120, t1: 32, td: 0.3, th: 1.4 },
 };
 
 // Radio Paname: 98 BPM boom-bap in D minor (Dm9 – Bbmaj9 – Gm9 – A7b9), FM e-piano stabs, musette-accordion lead.
@@ -578,6 +580,10 @@ export class AudioSystem {
     this.nz(v, c.brown, t, 0.002, g.bm, g.bdd * 2, [c.shaper(3), c.bq('lowpass', 1000 * k, 0.8)]); // boom
     this.tn(v, 'sine', g.t0 * k, g.t1, g.td * 0.6, t, 0.001, g.th, g.td);                           // thump
     if (kind === 'shotgun') this.nz(v, c.white, t + 0.006, 0.001, 0.5, 0.05, [c.bq('bandpass', 2500, 0.7)]);
+    if (kind === 'sniper') {
+      this.nz(v, c.white, t, 0.0003, 0.9, 0.008, [c.bq('highpass', 5000)]);                     // supersonic snap
+      this.nz(v, c.pink, t + 0.08, 0.06, 0.35, 1.2, [c.bq('lowpass', 700, 0.7)]);               // rolling echo
+    }
     if (isPlayer) { this.nz(v, c.white, t + 0.025, 0.0005, 0.12, 0.01, [c.bq('bandpass', 4200, 4)]); this.duck(0.35, 0.4); }
     else if (v.d < 15) this.duck(0.2, 0.3);
   }
@@ -732,6 +738,54 @@ export class AudioSystem {
     this.tn(v, 'sine', jit(150, 0.15), 48, 0.09, t, 0.001, 1, 0.13);
     this.nz(v, c.brown, t, 0.001, 0.9, 0.06, [c.bq('lowpass', 900)]);
     this.nz(v, c.white, t, 0.0005, 0.45, 0.025, [c.bq('bandpass', jit(2200, 0.2), 1.2)]);
+  }
+
+  /** Bat swinging through the air (whoosh with a doppler-ish sweep). */
+  batSwing(pos: Vec3): void {
+    const v = this.begin(v3(pos), 0.45, 0.05);
+    if (!v) return;
+    const c = this.c, t = v.t, bp = c.bq('bandpass', 500, 2.2);
+    c.sweep(bp.frequency, 450, 1700, t, t + 0.16);
+    this.nz(v, c.white, t, 0.07, 0.9, 0.14, [bp]);
+  }
+  /** Wooden bat hitting a body: dull knock + crack. */
+  batHit(pos: Vec3): void {
+    const v = this.begin(v3(pos), 0.85, 0.2);
+    if (!v) return;
+    const c = this.c, t = v.t;
+    this.tn(v, 'sine', jit(120, 0.12), 42, 0.1, t, 0.001, 1.2, 0.16, [c.shaper(2)]);
+    this.nz(v, c.brown, t, 0.001, 1, 0.08, [c.bq('lowpass', 800)]);
+    this.nz(v, c.white, t, 0.0005, 0.6, 0.03, [c.bq('bandpass', jit(1100, 0.15), 3)]);               // wood knock
+    this.tn(v, 'triangle', jit(620, 0.1), 0, 0, t, 0.0005, 0.25, 0.06, [c.bq('bandpass', 700, 5)]);
+  }
+  /** Something thrown by hand (grenade, bottle). */
+  throwWhoosh(pos: Vec3): void {
+    const v = this.begin(v3(pos), 0.3, 0.05);
+    if (!v) return;
+    const c = this.c, t = v.t, bp = c.bq('bandpass', 700, 1.5);
+    c.sweep(bp.frequency, 700, 1300, t, t + 0.2);
+    this.nz(v, c.pink, t, 0.05, 0.7, 0.18, [bp]);
+  }
+  /** Grenade bouncing on the ground: metal clank. */
+  grenadeBounce(pos: Vec3, strength = 1): void {
+    const k = clamp(strength, 0.2, 1);
+    const v = this.begin(v3(pos), 0.45 * k, 0.1);
+    if (!v) return;
+    const c = this.c, t = v.t, f = rnd(900, 1300);
+    this.nz(v, c.white, t, 0.0005, 0.6, 0.015, [c.bq('bandpass', 2600, 1.5)]);
+    for (const r of [1, 2.3]) this.tn(v, 'sine', f * r, 0, 0, t, 0.0005, 0.18 / r, rnd(0.05, 0.1));
+    this.nz(v, c.brown, t, 0.001, 0.5, 0.04, [c.bq('lowpass', 400)]);
+  }
+  /** Molotov: bottle shatters and the fuel catches (glass + whoomp). */
+  bottleBreak(pos: Vec3): void {
+    const v = this.begin(v3(pos), 1, 0.4);
+    if (!v) return;
+    const c = this.c, t = v.t, lp = c.bq('lowpass', 600, 0.7);
+    this.glass(v, t, 0.75, 12);
+    c.sweep(lp.frequency, 300, 2400, t + 0.03, t + 0.35);
+    this.nz(v, c.brown, t + 0.03, 0.08, 1.2, 0.9, [lp, c.shaper(2)]);                             // whoomp
+    this.nz(v, c.crackle, t + 0.1, 0.15, 0.7, 0.9, [c.bq('highpass', 1800)], 1.6);                  // flames
+    if (v.d < 20) this.duck(0.3, 0.5);
   }
 
   footstep(pos: Vec3, run = false): void {

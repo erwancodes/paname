@@ -1,7 +1,7 @@
 // AI traffic: cars follow the road graph (lanes, turns, the Etoile roundabout, traffic lights).
 import { EDGES, NODES, RING_NODE, ETOILE, lanePos, lightState, nearestEdge, type Edge, type Axis } from '../world/layout';
 import { clamp, rand, pick, lerp } from '../util';
-import type { Vehicle, CarKind } from './vehicles';
+import { pickTrafficKind, type Vehicle, type CarKind } from './vehicles';
 import type { Game } from './game';
 
 interface Stop {
@@ -25,11 +25,17 @@ export interface CarAI {
   reverseT: number;
   fleeT: number;
   hornT: number;
-  /** for police: route goal */
+  /** route goal (goal-driven cars: police, emergency vehicles) */
   tx: number;
   tz: number;
+  /** time until the next A* replan */
   replanT: number;
   aggro: number;
+  /** A* route: edge ids to take after `edge`, next index, goal it was planned for */
+  route?: number[];
+  routeI?: number;
+  rgx?: number;
+  rgz?: number;
 }
 
 const P = { x: 0, z: 0 };
@@ -64,6 +70,10 @@ export function newAI(): CarAI {
     tz: 0,
     replanT: 0,
     aggro: 0,
+    route: [],
+    routeI: 0,
+    rgx: 1e9,
+    rgz: 1e9,
   };
 }
 
@@ -139,7 +149,7 @@ function chooseNext(e: Edge, goalX?: number, goalZ?: number): Edge {
       bd = Infinity;
     for (const o of outs) {
       const m = NODES[o.to];
-      const d = Math.hypot(m.x - goalX, m.z - goalZ) + rand(0, 25);
+      const d = Math.hypot(m.x - goalX, m.z - goalZ) + rand(0, 6);
       if (d < bd) {
         bd = d;
         best = o;
@@ -169,9 +179,156 @@ function chooseNext(e: Edge, goalX?: number, goalZ?: number): Edge {
   return outs[outs.length - 1];
 }
 
+// ---- routing: A* over the road graph toward (ai.tx, ai.tz), shared by every goal-driven car
+const U_TURN_COST = 45,
+  TURN_COST = 6,
+  RING_COST = 30,
+  REPLAN_MOVE = 20;
+let rG: Float64Array, rVia: Int32Array, rSeen: Int32Array, rDone: Int32Array, hN: Int32Array, hF: Float64Array;
+let rStamp = 0,
+  hLen = 0,
+  routeBudget = 1; // searches left this frame (reset by Traffic.update)
+
+function hPush(n: number, f: number) {
+  let i = hLen++;
+  while (i > 0) {
+    const p = (i - 1) >> 1;
+    if (hF[p] <= f) break;
+    hN[i] = hN[p];
+    hF[i] = hF[p];
+    i = p;
+  }
+  hN[i] = n;
+  hF[i] = f;
+}
+function hPop() {
+  const top = hN[0];
+  const n = hN[--hLen],
+    f = hF[hLen];
+  let i = 0;
+  for (;;) {
+    let c = 2 * i + 1;
+    if (c >= hLen) break;
+    if (c + 1 < hLen && hF[c + 1] < hF[c]) c++;
+    if (hF[c] >= f) break;
+    hN[i] = hN[c];
+    hF[i] = hF[c];
+    i = c;
+  }
+  hN[i] = n;
+  hF[i] = f;
+  return top;
+}
+
+/** Plans ai.route from the end of the committed path (EDGES[ai.edge].to) to (ai.tx, ai.tz). */
+function planRoute(ai: CarAI) {
+  if (!rG) {
+    const nn = NODES.length,
+      ne = EDGES.length + 8;
+    rG = new Float64Array(nn);
+    rVia = new Int32Array(nn);
+    rSeen = new Int32Array(nn);
+    rDone = new Int32Array(nn);
+    hN = new Int32Array(ne);
+    hF = new Float64Array(ne);
+  }
+  const route = ai.route ?? (ai.route = []);
+  route.length = 0;
+  ai.routeI = 0;
+  ai.rgx = ai.tx;
+  ai.rgz = ai.tz;
+  ai.replanT = rand(0.9, 1.2);
+  if (ai.edge < 0) return false;
+  const gx = ai.tx,
+    gz = ai.tz;
+  const ge = nearestEdge(gx, gz).edge;
+  const e0 = EDGES[ai.edge];
+  const start = e0.to;
+  const stamp = ++rStamp;
+  hLen = 0;
+  rSeen[start] = stamp;
+  rG[start] = 0;
+  rVia[start] = e0.id;
+  hPush(start, Math.hypot(NODES[start].x - gx, NODES[start].z - gz));
+  let best = Infinity,
+    bestN = -1;
+  while (hLen > 0 && hF[0] < best) {
+    const n = hPop();
+    if (rDone[n] === stamp) continue;
+    rDone[n] = stamp;
+    const N = NODES[n];
+    const g0 = rG[n];
+    // the goal lies on edge ge: finish from either end
+    if (n === ge.from || n === ge.to) {
+      const t = g0 + Math.hypot(N.x - gx, N.z - gz);
+      if (t < best) {
+        best = t;
+        bestN = n;
+      }
+    }
+    const via = EDGES[rVia[n]];
+    const hv = headingOf(via);
+    for (const id of N.out) {
+      const o = EDGES[id];
+      const m = o.to;
+      if (rDone[m] === stamp) continue;
+      let c = o.len;
+      if (id === via.rev) c += U_TURN_COST;
+      else if (N.ring) c += RING_COST;
+      else if (Math.abs(Math.sin(headingOf(o) - hv)) > 0.1) c += TURN_COST;
+      const g1 = g0 + c;
+      if (rSeen[m] === stamp && g1 >= rG[m]) continue;
+      rSeen[m] = stamp;
+      rG[m] = g1;
+      rVia[m] = id;
+      hPush(m, g1 + Math.hypot(NODES[m].x - gx, NODES[m].z - gz));
+    }
+  }
+  if (bestN < 0) return false;
+  for (let n = bestN, guard = 0; n !== start && guard < 4000; guard++) {
+    const id = rVia[n];
+    route.push(id);
+    n = EDGES[id].from;
+  }
+  route.reverse();
+  // then drive onto the goal edge itself
+  route.push(ge.from === bestN ? ge.id : ge.rev);
+  return true;
+}
+
+/** Next edge out of e for a goal-driven car: follow the A* route, (re)plan if needed, greedy fallback. */
+function routeNext(ai: CarAI, e: Edge): Edge {
+  const r = ai.route;
+  if (r) {
+    for (let i = ai.routeI ?? 0; i < r.length; i++) {
+      if (EDGES[r[i]].from === e.to) {
+        ai.routeI = i + 1;
+        return EDGES[r[i]];
+      }
+    }
+  }
+  if (routeBudget > 0) {
+    routeBudget--;
+    if (planRoute(ai) && ai.route!.length) {
+      ai.routeI = 1;
+      return EDGES[ai.route![0]];
+    }
+  }
+  return chooseNext(e, ai.tx, ai.tz);
+}
+
+/** True if the route already knows the edge after the committed path. */
+function routeReady(ai: CarAI) {
+  const r = ai.route;
+  if (!r || ai.edge < 0) return false;
+  const to = EDGES[ai.edge].to;
+  for (let i = ai.routeI ?? 0; i < r.length; i++) if (EDGES[r[i]].from === to) return true;
+  return false;
+}
+
 function extend(ai: CarAI, goal: boolean) {
   const e = EDGES[ai.edge];
-  const next = chooseNext(e, goal ? ai.tx : undefined, goal ? ai.tz : undefined);
+  const next = goal ? routeNext(ai, e) : chooseNext(e);
   const n = NODES[e.to];
   lanePos(e, ai.lane, e.s1, P);
   const h0 = headingOf(e),
@@ -242,7 +399,7 @@ export function planFrom(v: Vehicle, ai: CarAI) {
 }
 
 export class Traffic {
-  target = 36;
+  target = 40;
   parkedTarget = 14;
   private spawnT = 0;
   private time = 0;
@@ -291,6 +448,7 @@ export class Traffic {
 
   update(dt: number) {
     this.time += dt;
+    routeBudget = 1;
     const g = this.g;
     const pl = g.player;
     const ox = pl.x,
@@ -310,8 +468,7 @@ export class Traffic {
       if (n < tgt) {
         const sp = this.findSpawn(ox, oz, n < tgt * 0.5 ? 90 : 120, 250);
         if (sp && g.net.mine(sp.x, sp.z)) {
-          const r = Math.random();
-          const kind: CarKind = r < 0.3 ? 'hatch' : r < 0.58 ? 'sedan' : r < 0.74 ? 'taxi' : r < 0.88 ? 'van' : 'sport';
+          const kind: CarKind = pickTrafficKind(false);
           this.spawnCar(kind, sp.e, sp.s, sp.k);
         }
       }
@@ -351,8 +508,7 @@ export class Traffic {
       if (d < 60 || d > 200) continue;
       if (!this.g.net.mine(x, z)) continue;
       if (!this.freeSpot(x, z, 7)) continue;
-      const r = Math.random();
-      const kind: CarKind = r < 0.38 ? 'hatch' : r < 0.7 ? 'sedan' : r < 0.82 ? 'van' : r < 0.92 ? 'taxi' : 'sport';
+      const kind: CarKind = pickTrafficKind(true);
       const v = this.g.vehicles.spawn(kind, x, z, headingOf(e) + rand(-0.03, 0.03));
       v.driver = 'parked';
       return;
@@ -367,8 +523,17 @@ export class Traffic {
     ai.fleeT = Math.max(ai.fleeT, t);
   }
 
-  /** Shared driving routine (also used by police cars). */
-  drive(v: Vehicle, ai: CarAI, dt: number, opts?: { goal?: boolean; ignoreLights?: boolean; speedK?: number; ram?: Vehicle | null }) {
+  /**
+   * Shared driving routine (also used by police cars and emergency vehicles).
+   * goal: route to (ai.tx, ai.tz) with A* on the road graph (replanned ~1 s or when the goal moves > 20 m).
+   * arrive: with goal, brake to stop about `arrive` metres from the goal where the path passes it.
+   */
+  drive(
+    v: Vehicle,
+    ai: CarAI,
+    dt: number,
+    opts?: { goal?: boolean; ignoreLights?: boolean; speedK?: number; ram?: Vehicle | null; arrive?: number },
+  ) {
     if (v.dead || v.onFire) {
       v.inThrottle = 0;
       v.inBrake = 1;
@@ -384,6 +549,14 @@ export class Traffic {
     const ignoreLights = fleeing || !!opts?.ignoreLights;
     const speedK = (opts?.speedK ?? 1) * (fleeing ? 1.7 : 1);
     if (ai.px.length === 0 || ai.edge < 0) planFrom(v, ai);
+    if (goal) {
+      ai.replanT -= dt;
+      const moved = Math.hypot(ai.tx - (ai.rgx ?? 1e9), ai.tz - (ai.rgz ?? 1e9)) > REPLAN_MOVE;
+      if ((ai.replanT <= 0 || moved) && routeBudget > 0) {
+        routeBudget--;
+        planRoute(ai);
+      }
+    }
     const fx = Math.sin(v.h),
       fz = Math.cos(v.h);
     const vF = v.speed;
@@ -404,8 +577,11 @@ export class Traffic {
         planFrom(v, ai);
       }
     }
-    // extend path
-    if (ai.px.length - ai.head < 30 && remaining(ai) < 60) extend(ai, goal);
+    // extend path (a goal car waits a few frames for a route search if it can)
+    if (ai.px.length - ai.head < 30) {
+      const rem = remaining(ai);
+      if (rem < 60 && (!goal || rem < 25 || routeBudget > 0 || routeReady(ai))) extend(ai, goal);
+    }
     // trim
     if (ai.head > 40) {
       ai.px.splice(0, ai.head - 4);
@@ -442,8 +618,27 @@ export class Traffic {
     let acc = Math.hypot(ai.px[ai.head] - v.x, ai.pz[ai.head] - v.z);
     for (let i = ai.head; i < ai.px.length && acc < 90; i++) {
       if (i > ai.head) acc += Math.hypot(ai.px[i] - ai.px[i - 1], ai.pz[i] - ai.pz[i - 1]);
-      const c = ai.cap[i] * speedK;
+      const c = ai.cap[i] * (ai.cap[i] > SPEED_TURN + 0.5 ? speedK : Math.min(speedK, 1.6));
       vt = Math.min(vt, Math.sqrt(c * c + 2 * A * acc));
+    }
+    // arrival: stop `arrive` metres short of the goal, where the path passes closest to it
+    if (goal && opts?.arrive !== undefined) {
+      const ar = opts.arrive;
+      let s = Math.hypot(ai.px[ai.head] - v.x, ai.pz[ai.head] - v.z),
+        bs = 0,
+        bd = Math.hypot(v.x - ai.tx, v.z - ai.tz);
+      for (let i = ai.head; i < ai.px.length && s < 120; i++) {
+        if (i > ai.head) s += Math.hypot(ai.px[i] - ai.px[i - 1], ai.pz[i] - ai.pz[i - 1]);
+        const d = Math.hypot(ai.px[i] - ai.tx, ai.pz[i] - ai.tz);
+        if (d < bd) {
+          bd = d;
+          bs = s;
+        }
+      }
+      if (bd < ar + 4) {
+        const stop = bd < ar ? bs - Math.sqrt(ar * ar - bd * bd) : bs;
+        vt = Math.min(vt, Math.sqrt(Math.max(0, 2 * A * stop)));
+      }
     }
     // lights
     while (ai.stops.length) {

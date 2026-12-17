@@ -1,17 +1,18 @@
-// Meshes and colliders of the enterable places (apartment, shops, bank, gun shop). See places.ts for the room frames.
+// Meshes and colliders of the enterable places (apartment, shops, bank, gun shop, casino). See places.ts for the room frames.
 //
-// Everything is drawn from one 2048² canvas atlas (8×8 cells of 256 px with 8 px wrapped gutters). Cells of the bottom
-// row "glow": the room material adds an emissive term for their bright texels (ceiling lights, screens, fridges, neon).
+// Everything is drawn from one 2048² canvas atlas (8×8 cells of 256 px with 8 px wrapped gutters). Cells of the two bottom
+// rows "glow": the room material adds an emissive term for their bright texels (ceiling lights, screens, fridges, neon).
 // The room material ignores the sun (rooms sit inside buildings whose shadows do not reach inside) and adds a warm
 // fill instead, so rooms read as lit indoor spaces day and night.
 //
-// Draw calls: 4 global meshes (storefronts, room shells, signs, glass) + per room within ~95 m: furniture (+ bank vault door).
+// Draw calls: 4 global meshes (storefronts, room shells, signs, glass) + per room within ~95 m: furniture (+ bank vault door,
+// apartment street door).
 import * as THREE from 'three';
 import type { CityMats } from './city';
 import { GeoBuf } from './builder';
-import { addPoly, Mat } from './colliders';
+import { addPoly, setColliderOn, Mat } from './colliders';
 import { LOTS, type Lot } from './lots';
-import { getPlaces, toWorld, toLocal, placeCenter, DOOR_H, type Place, type PlaceKind } from './places';
+import { getPlaces, toWorld, toLocal, placeCenter, DOOR_H, SLOT_D, type Place, type PlaceKind } from './places';
 import type { P2 } from './layout';
 import { SHOP_H } from '../textures';
 import { Rng } from '../util';
@@ -22,6 +23,8 @@ export interface Interiors {
   update(camX: number, camZ: number): void;
   /** bank vault door: 0 = closed, 1 = fully open (place index from getPlaces()) */
   setVault(place: number, open01: number): void;
+  /** apartment street door: 0 = closed (blocks bodies, bullets and sight), 1 = open against the room */
+  setDoor(place: number, open01: number): void;
 }
 
 // =============================================================================================
@@ -48,8 +51,9 @@ const K = {
   goods: [0, 2], drinks: [1, 2], cigs: [2, 2], press: [3, 2], guns: [4, 2], ammo: [5, 2], jewels: [6, 2], cash: [7, 2],
   gold: [0, 3], fabric: [1, 3], sheets: [2, 3], rug: [3, 3], painting: [4, 3], vault: [5, 3], panel: [6, 3], rustic: [7, 3],
   awnO: [0, 4], fanlight: [1, 4], doorPanel: [2, 4], black: [3, 4], white: [4, 4], brass: [5, 4], pegboard: [6, 4], awnR: [7, 4],
-  awnP: [0, 5],
-  // glow row (v < 0.125)
+  awnP: [0, 5], felt: [1, 5], wheel: [2, 5], layout: [3, 5], bjTable: [4, 5], casCarpet: [5, 5],
+  // glow rows (v < 0.25)
+  reels: [0, 6], casNeon: [1, 6], bulbs: [2, 6], crystal: [3, 6], bottles: [4, 6],
   light: [0, 7], tv: [1, 7], fridge: [2, 7], monitor: [3, 7], atm: [4, 7], shade: [5, 7], niche: [6, 7], neon: [7, 7],
 } as const;
 type CellName = keyof typeof K;
@@ -57,14 +61,16 @@ const C = Object.fromEntries(Object.entries(K).map(([k, v]) => [k, cellUV(v[0], 
 const cu = (c: Cell, f: number) => c.u0 + (c.u1 - c.u0) * f;
 const cv = (c: Cell, f: number) => c.v0 + (c.v1 - c.v0) * f;
 
-// sign atlas (1024²): one 1024×128 row per place, misc cells on the last row
-const SIGN_ROWS = 7;
+// sign atlas (1024×2048): one 1024×128 row per place, misc cells on the last row
+const SG_H = 2048,
+  SIGN_ROWS = SG_H / 128 - 1,
+  MISC_Y = SG_H - 128;
 function signCell(p: Place): Cell {
   const r = Math.min(p.i, SIGN_ROWS - 1);
-  return { u0: 4 / 1024, u1: 1020 / 1024, v0: 1 - (r * 128 + 125) / 1024, v1: 1 - (r * 128 + 3) / 1024 };
+  return { u0: 4 / 1024, u1: 1020 / 1024, v0: 1 - (r * 128 + 125) / SG_H, v1: 1 - (r * 128 + 3) / SG_H };
 }
-const CAROTTE: Cell = { u0: 2 / 1024, u1: 126 / 1024, v0: 1 - 1022 / 1024, v1: 1 - 898 / 1024 };
-const NUMBER: Cell = { u0: 514 / 1024, u1: 638 / 1024, v0: 1 - 1022 / 1024, v1: 1 - 898 / 1024 };
+const CAROTTE: Cell = { u0: 2 / 1024, u1: 126 / 1024, v0: 1 - (MISC_Y + 126) / SG_H, v1: 1 - (MISC_Y + 2) / SG_H };
+const NUMBER: Cell = { u0: 514 / 1024, u1: 638 / 1024, v0: 1 - (MISC_Y + 126) / SG_H, v1: 1 - (MISC_Y + 2) / SG_H };
 
 // =============================================================================================
 // Canvas drawing
@@ -1147,6 +1153,432 @@ const DRAW: Partial<Record<CellName, [Draw, boolean?]>> = {
     },
     false,
   ],
+  // ---- casino
+  felt: [
+    (t, r) => {
+      fill(t, '#0f5a32');
+      blotch(t, r, 10, 'rgba(0,0,0,0.07)', 30, 80);
+      blotch(t, r, 6, 'rgba(120,255,170,0.04)', 30, 70);
+      grain(t, r, 6000, 0.035);
+    },
+  ],
+  wheel: [
+    (t) => {
+      fill(t, '#0f5a32');
+      const c = S / 2,
+        n = 37;
+      const disc = (rad: number, col: string | CanvasGradient) => {
+        t.fillStyle = col;
+        t.beginPath();
+        t.arc(c, c, rad, 0, Math.PI * 2);
+        t.fill();
+      };
+      disc(119, '#2e1608');
+      disc(110, '#7a4520');
+      disc(101, '#24120a');
+      for (let i = 0; i < n; i++) {
+        const a0 = (i / n) * Math.PI * 2 - Math.PI / 2,
+          a1 = ((i + 1) / n) * Math.PI * 2 - Math.PI / 2;
+        t.fillStyle = i === 0 ? '#1f8a3e' : i % 2 ? '#c62828' : '#16181a';
+        t.beginPath();
+        t.arc(c, c, 97, a0, a1);
+        t.arc(c, c, 73, a1, a0, true);
+        t.closePath();
+        t.fill();
+      }
+      t.strokeStyle = '#d8b25a';
+      t.lineWidth = 1.2;
+      t.beginPath();
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * Math.PI * 2 - Math.PI / 2;
+        t.moveTo(c + Math.cos(a) * 73, c + Math.sin(a) * 73);
+        t.lineTo(c + Math.cos(a) * 97, c + Math.sin(a) * 97);
+      }
+      t.stroke();
+      const g = t.createRadialGradient(c - 18, c - 18, 4, c, c, 73);
+      g.addColorStop(0, '#a87540');
+      g.addColorStop(1, '#4a2a12');
+      disc(73, g);
+      t.strokeStyle = '#e2bf62';
+      t.lineWidth = 5;
+      t.beginPath();
+      for (let k = 0; k < 4; k++) {
+        const a = (k * Math.PI) / 2 + 0.4;
+        t.moveTo(c, c);
+        t.lineTo(c + Math.cos(a) * 48, c + Math.sin(a) * 48);
+      }
+      t.stroke();
+      disc(17, '#e2bf62');
+      disc(7, '#fff1c4');
+      t.fillStyle = '#ffffff';
+      t.beginPath();
+      t.arc(c + 86, c - 22, 4.5, 0, Math.PI * 2);
+      t.fill();
+    },
+    false,
+  ],
+  layout: [
+    (t) => {
+      fill(t, '#0f5a32');
+      t.save();
+      t.scale(1, 1.93); // drawn for a 2.7 x 1.4 m top (virtual 240 x 124), canvas bottom = player side
+      const RED = new Set([1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36]);
+      const cw = 17,
+        y0 = 8,
+        rh = 22,
+        zx = 8 + 12 * cw;
+      t.textAlign = 'center';
+      t.textBaseline = 'middle';
+      t.strokeStyle = 'rgba(255,255,255,0.85)';
+      t.lineWidth = 1;
+      // zero on the right, next to the wheel
+      t.fillStyle = '#1f8a3e';
+      t.fillRect(zx, y0, 22, rh * 3);
+      t.strokeRect(zx, y0, 22, rh * 3);
+      t.font = 'bold 11px Arial';
+      t.fillStyle = '#ffffff';
+      t.fillText('0', zx + 11, y0 + rh * 1.5);
+      for (let c = 0; c < 12; c++)
+        for (let row = 0; row < 3; row++) {
+          const n = 3 * c + 3 - row,
+            x = zx - (c + 1) * cw,
+            y = y0 + row * rh;
+          t.fillStyle = RED.has(n) ? '#b71c1c' : '#141414';
+          t.fillRect(x, y, cw, rh);
+          t.strokeRect(x, y, cw, rh);
+          t.fillStyle = '#ffffff';
+          t.fillText(String(n), x + cw / 2, y + rh / 2 + 1);
+        }
+      // dozens, then the even-money bets
+      t.font = 'bold 8px Arial';
+      const dz = ['1er 12', '2e 12', '3e 12'];
+      for (let k = 0; k < 3; k++) {
+        const x = zx - (k + 1) * 4 * cw;
+        t.strokeRect(x, y0 + rh * 3 + 2, 4 * cw, 16);
+        t.fillStyle = '#f3e6c0';
+        t.fillText(dz[k], x + 2 * cw, y0 + rh * 3 + 10);
+      }
+      const ev = ['1-18', 'PAIR', '', '', 'IMPAIR', '19-36'];
+      for (let k = 0; k < 6; k++) {
+        const x = zx - (k + 1) * 2 * cw,
+          y = y0 + rh * 3 + 20;
+        t.strokeRect(x, y, 2 * cw, 18);
+        if (k === 2 || k === 3) {
+          t.fillStyle = k === 2 ? '#c62828' : '#111111';
+          t.beginPath();
+          t.moveTo(x + cw, y + 3);
+          t.lineTo(x + cw + 10, y + 9);
+          t.lineTo(x + cw, y + 15);
+          t.lineTo(x + cw - 10, y + 9);
+          t.closePath();
+          t.fill();
+        } else {
+          t.fillStyle = '#f3e6c0';
+          t.fillText(ev[k], x + cw, y + 9.5);
+        }
+      }
+      t.restore();
+    },
+    false,
+  ],
+  bjTable: [
+    (t) => {
+      fill(t, '#0f5a32');
+      t.save();
+      t.scale(1, 2.32); // drawn for a 4.4 x 1.9 m top (virtual 240 x 103), canvas bottom = player side
+      const cx = 120,
+        cy = -50;
+      t.strokeStyle = '#e8c466';
+      t.lineWidth = 1.2;
+      for (const R of [96, 116]) {
+        t.beginPath();
+        t.arc(cx, cy, R, Math.PI / 2 - 0.95, Math.PI / 2 + 0.95);
+        t.stroke();
+      }
+      const arcText = (s: string, R: number, px: number, col: string) => {
+        t.font = `bold ${px}px Georgia`;
+        t.fillStyle = col;
+        t.textAlign = 'center';
+        t.textBaseline = 'middle';
+        let a = Math.PI / 2 + t.measureText(s).width / R / 2;
+        for (const ch of s) {
+          const w = t.measureText(ch).width;
+          a -= w / R / 2;
+          t.save();
+          t.translate(cx + Math.cos(a) * R, cy + Math.sin(a) * R);
+          t.rotate(a - Math.PI / 2);
+          t.fillText(ch, 0, 0);
+          t.restore();
+          a -= w / R / 2;
+        }
+      };
+      arcText('BLACKJACK PAIE 3 POUR 2', 106, 9, '#f3cf6a');
+      arcText('LA BANQUE TIRE À 16 ET RESTE À 17', 87, 6, '#e9e3cf');
+      arcText('ASSURANCE PAIE 2 POUR 1', 72, 6, '#e9e3cf');
+      // betting boxes
+      t.lineWidth = 1.5;
+      for (let k = -2; k <= 2; k++) {
+        const a = Math.PI / 2 + k * 0.28;
+        t.beginPath();
+        t.arc(cx + Math.cos(a) * 134, cy + Math.sin(a) * 134, 8, 0, Math.PI * 2);
+        t.stroke();
+      }
+      // dealer's chip tray outline
+      t.fillStyle = 'rgba(0,0,0,0.3)';
+      t.fillRect(84, 0, 72, 12);
+      t.restore();
+    },
+    false,
+  ],
+  casCarpet: [
+    (t, r) => {
+      fill(t, '#5e0f1b');
+      grain(t, r, 6000, 0.05);
+      const h = S / 2;
+      wrap9(t, () => {
+        for (let i = 0; i < 2; i++)
+          for (let j = 0; j < 2; j++) {
+            const x = i * h + h / 2,
+              y = j * h + h / 2;
+            t.strokeStyle = '#c9a24a';
+            for (const [R, w] of [
+              [54, 3],
+              [40, 1.2],
+            ]) {
+              t.lineWidth = w;
+              t.beginPath();
+              t.moveTo(x, y - R);
+              t.lineTo(x + R, y);
+              t.lineTo(x, y + R);
+              t.lineTo(x - R, y);
+              t.closePath();
+              t.stroke();
+            }
+            t.fillStyle = '#1d6f6a';
+            t.beginPath();
+            t.arc(x, y, 15, 0, Math.PI * 2);
+            t.fill();
+            t.fillStyle = '#e0bb5c';
+            t.beginPath();
+            t.arc(x, y, 6, 0, Math.PI * 2);
+            t.fill();
+            // small flower where the diamonds meet
+            const fx = i * h,
+              fy = j * h;
+            t.fillStyle = '#1d6f6a';
+            for (let k = 0; k < 4; k++) {
+              const a = (k * Math.PI) / 2;
+              t.beginPath();
+              t.arc(fx + Math.cos(a) * 9, fy + Math.sin(a) * 9, 6, 0, Math.PI * 2);
+              t.fill();
+            }
+            t.fillStyle = '#e0bb5c';
+            t.beginPath();
+            t.arc(fx, fy, 4, 0, Math.PI * 2);
+            t.fill();
+          }
+      });
+      blotch(t, r, 8, 'rgba(0,0,0,0.08)', 30, 80);
+    },
+  ],
+  // ---- casino glow cells
+  reels: [
+    (t) => {
+      fill(t, '#160a0c');
+      const g = t.createLinearGradient(0, 6, 0, 46);
+      g.addColorStop(0, '#e0303f');
+      g.addColorStop(1, '#7a0d18');
+      t.fillStyle = g;
+      t.fillRect(8, 6, S - 16, 40);
+      t.textAlign = 'center';
+      t.textBaseline = 'middle';
+      t.font = 'bold 30px Georgia';
+      t.shadowColor = '#ffd34d';
+      t.shadowBlur = 10;
+      t.fillStyle = '#ffe27a';
+      t.fillText('JACKPOT', S / 2, 27);
+      t.shadowBlur = 0;
+      const seven = (x: number, y: number) => {
+        t.font = 'bold 34px Georgia';
+        t.fillStyle = '#d0101e';
+        t.fillText('7', x, y + 1);
+      };
+      const bar = (x: number, y: number) => {
+        t.fillStyle = '#111111';
+        t.fillRect(x - 24, y - 11, 48, 22);
+        t.font = 'bold 15px Arial';
+        t.fillStyle = '#ffffff';
+        t.fillText('BAR', x, y + 1);
+      };
+      const cherry = (x: number, y: number) => {
+        t.strokeStyle = '#2e7d32';
+        t.lineWidth = 2.5;
+        t.beginPath();
+        t.moveTo(x - 9, y + 4);
+        t.quadraticCurveTo(x - 4, y - 12, x + 6, y - 16);
+        t.moveTo(x + 8, y + 6);
+        t.quadraticCurveTo(x + 8, y - 8, x + 6, y - 16);
+        t.stroke();
+        t.fillStyle = '#c4161c';
+        for (const [px, py] of [
+          [x - 9, y + 8],
+          [x + 8, y + 10],
+        ]) {
+          t.beginPath();
+          t.arc(px, py, 8, 0, Math.PI * 2);
+          t.fill();
+        }
+        t.fillStyle = 'rgba(255,255,255,0.7)';
+        t.fillRect(x - 12, y + 3, 3, 3);
+        t.fillRect(x + 5, y + 5, 3, 3);
+      };
+      const reels = [
+        [cherry, seven, bar],
+        [bar, seven, cherry],
+        [cherry, seven, bar],
+      ];
+      for (let i = 0; i < 3; i++) {
+        const x = 14 + i * 74;
+        const rg = t.createLinearGradient(0, 58, 0, 200);
+        rg.addColorStop(0, '#8d8d8d');
+        rg.addColorStop(0.25, '#ffffff');
+        rg.addColorStop(0.75, '#ffffff');
+        rg.addColorStop(1, '#8d8d8d');
+        t.fillStyle = rg;
+        t.fillRect(x, 58, 64, 142);
+        for (let k = 0; k < 3; k++) reels[i][k](x + 32, 82 + k * 47);
+        t.strokeStyle = '#c9a24a';
+        t.lineWidth = 3;
+        t.strokeRect(x, 58, 64, 142);
+      }
+      t.fillStyle = 'rgba(255,40,40,0.85)';
+      t.fillRect(8, 128, S - 16, 3);
+      t.fillStyle = '#050505';
+      t.fillRect(40, 210, 160, 24);
+      t.font = 'bold 17px monospace';
+      t.fillStyle = '#ff9a1f';
+      t.fillText('CRÉDIT 0500', S / 2, 223);
+    },
+    false,
+  ],
+  casNeon: [
+    (t) => {
+      fill(t, '#14060a');
+      t.save();
+      t.scale(1, 240 / 338); // drawn for a 1.1 x 1.55 m blade sign (virtual 240 x 338)
+      t.strokeStyle = '#f3cf6a';
+      t.lineWidth = 5;
+      t.shadowColor = '#ffcf4a';
+      t.shadowBlur = 12;
+      t.strokeRect(10, 10, 220, 318);
+      t.shadowBlur = 0;
+      t.fillStyle = '#fff3c4';
+      for (let x = 24; x <= 216; x += 24)
+        for (const y of [10, 328]) {
+          t.beginPath();
+          t.arc(x, y, 4, 0, Math.PI * 2);
+          t.fill();
+        }
+      for (let y = 36; y <= 304; y += 26.8)
+        for (const x of [10, 230]) {
+          t.beginPath();
+          t.arc(x, y, 4, 0, Math.PI * 2);
+          t.fill();
+        }
+      t.font = 'bold 48px Georgia';
+      t.textAlign = 'center';
+      t.textBaseline = 'middle';
+      const L = 'CASINO';
+      for (let i = 0; i < L.length; i++) {
+        const y = 42 + i * 51;
+        t.shadowColor = '#ff1a3c';
+        t.shadowBlur = 16;
+        t.fillStyle = '#ff3b55';
+        t.fillText(L[i], 120, y);
+        t.shadowBlur = 0;
+        t.lineWidth = 1.6;
+        t.strokeStyle = '#ffe6ea';
+        t.strokeText(L[i], 120, y);
+      }
+      t.restore();
+    },
+    false,
+  ],
+  bulbs: [
+    (t) => {
+      fill(t, '#3a2a0e');
+      for (let i = 0; i < 4; i++)
+        for (let j = 0; j < 4; j++) {
+          const x = 30 + i * 60,
+            y = 30 + j * 60;
+          t.fillStyle = '#20180a';
+          t.beginPath();
+          t.arc(x, y, 22, 0, Math.PI * 2);
+          t.fill();
+          const g = t.createRadialGradient(x - 4, y - 4, 2, x, y, 18);
+          g.addColorStop(0, '#ffffff');
+          g.addColorStop(0.45, '#ffe9a6');
+          g.addColorStop(1, '#f0a83a');
+          t.fillStyle = g;
+          t.beginPath();
+          t.arc(x, y, 18, 0, Math.PI * 2);
+          t.fill();
+        }
+    },
+  ],
+  crystal: [
+    (t, r) => {
+      for (let x = 0; x < S; x += 20) {
+        const g = t.createLinearGradient(x, 0, x + 20, 0);
+        g.addColorStop(0, '#eef4ff');
+        g.addColorStop(0.5, '#9fb0c6');
+        g.addColorStop(1, '#f8fbff');
+        t.fillStyle = g;
+        t.fillRect(x, 0, 20, S);
+      }
+      t.fillStyle = 'rgba(255,236,190,0.55)';
+      for (let y = 0; y < S; y += 40) t.fillRect(0, y, S, 3);
+      for (let k = 0; k < 140; k++) {
+        const x = r.next() * S,
+          y = r.next() * S,
+          s = r.range(1.5, 4);
+        t.fillStyle = r.next() < 0.7 ? '#ffffff' : '#ffe2a0';
+        t.beginPath();
+        t.moveTo(x, y - s * 2);
+        t.lineTo(x + s * 0.5, y);
+        t.lineTo(x, y + s * 2);
+        t.lineTo(x - s * 0.5, y);
+        t.fill();
+        t.beginPath();
+        t.moveTo(x - s * 2, y);
+        t.lineTo(x, y + s * 0.5);
+        t.lineTo(x + s * 2, y);
+        t.lineTo(x, y - s * 0.5);
+        t.fill();
+      }
+    },
+  ],
+  bottles: [
+    (t, r) => {
+      const GL = ['#2e7d32', '#6d4c1d', '#b0bec5', '#8d1b1b', '#c9a227', '#1b3d6d', '#e0e0e0'];
+      shelves(t, 3, '#ffcf8a', '#3a2414', (x, base, room) => {
+        const w = r.int(11, 17),
+          h = room * r.range(0.62, 0.95),
+          neck = h * r.range(0.3, 0.42),
+          body = h - neck;
+        t.fillStyle = r.pick(GL);
+        t.fillRect(x, base - body, w, body);
+        t.fillRect(x + w * 0.32, base - h, w * 0.36, neck + 1);
+        t.fillStyle = 'rgba(255,255,255,0.35)';
+        t.fillRect(x + 2, base - body + 3, 2, body - 6);
+        if (r.next() < 0.6) {
+          t.fillStyle = '#f4ead2';
+          t.fillRect(x + 1, base - body * 0.6, w - 2, body * 0.28);
+        }
+        return w + r.int(3, 7);
+      });
+    },
+  ],
 };
 
 function hashStr(s: string) {
@@ -1235,11 +1667,13 @@ const SIGN_STYLE: Record<PlaceKind, SignStyle> = {
   bank: { bg: '#163a2a', fg: '#e3c46b', font: (px) => `bold ${px}px Georgia, "Times New Roman", serif`, sp: 12, line: '#e3c46b' },
   gun: { bg: '#23292e', fg: '#eceff1', font: (px) => `bold ${px}px Impact, "Arial Black", sans-serif`, sp: 16, line: '#b71c1c' },
   apt: { bg: '#b8933a', fg: '#2b2111', font: (px) => `bold ${px}px Georgia, serif`, sp: 18 },
+  casino: { bg: '#6d0f1a', fg: '#f3cf6a', font: (px) => `bold ${px}px Georgia, "Times New Roman", serif`, sp: 14, line: '#f3cf6a' },
 };
 
 function drawSigns(places: Place[]): HTMLCanvasElement {
   const cvs = document.createElement('canvas');
-  cvs.width = cvs.height = 1024;
+  cvs.width = 1024;
+  cvs.height = SG_H;
   const g = cvs.getContext('2d')!;
   const W = 1024,
     H = 128;
@@ -1253,6 +1687,12 @@ function drawSigns(places: Place[]): HTMLCanvasElement {
       gr.addColorStop(0, '#e8c875');
       gr.addColorStop(0.5, '#b8933a');
       gr.addColorStop(1, '#7e6224');
+      g.fillStyle = gr;
+    } else if (p.kind === 'casino') {
+      const gr = g.createLinearGradient(0, 0, 0, H);
+      gr.addColorStop(0, '#9c1a28');
+      gr.addColorStop(0.5, s.bg);
+      gr.addColorStop(1, '#3e0810');
       g.fillStyle = gr;
     } else g.fillStyle = s.bg;
     g.fillRect(0, 0, W, H);
@@ -1285,7 +1725,7 @@ function drawSigns(places: Place[]): HTMLCanvasElement {
   }
   // carotte (tabac): drawn squashed 2:1 because its quad is about twice as tall as wide
   g.save();
-  g.translate(0, 896);
+  g.translate(0, MISC_Y);
   g.scale(1, 0.5);
   g.fillStyle = '#7a1610';
   g.beginPath();
@@ -1311,7 +1751,7 @@ function drawSigns(places: Place[]): HTMLCanvasElement {
   g.restore();
   // blue enamel house number
   g.save();
-  g.translate(512, 896);
+  g.translate(512, MISC_Y);
   g.fillStyle = '#f4f4f4';
   g.fillRect(4, 14, 120, 100);
   g.fillStyle = '#1d3f8f';
@@ -1596,6 +2036,15 @@ function placeHoles(p: Place): { door: Hole; win: Hole[] } {
       1.1,
       2.7,
     );
+  else if (p.kind === 'casino')
+    win = mk(
+      [
+        [-6.8, -2.8],
+        [2.8, 6.8],
+      ],
+      0.7,
+      2.7,
+    );
   else
     win = mk(
       [
@@ -1668,6 +2117,10 @@ const STY: Record<PlaceKind, Style> = {
     floor: C.marble, ft: 2, ceil: C.plasterC, ct: 2, wall: C.paint, wt: 2, wallTint: '#ebe1c9',
     low: C.wainscot, lowTint: '#ffffff', lowH: 1.2, lights: [...grid2([-3.5, 0, 3.5], [2.2, 5.4, 8.6], 0.6, 0.6), [0, 12, 0.8, 0.25]],
   },
+  casino: {
+    floor: C.casCarpet, ft: 2, ceil: C.plasterC, ct: 2, wall: C.stripes, wt: 0.8, wallTint: '#a23a48',
+    low: C.wainscot, lowTint: '#7a4a32', lowH: 1.1, lights: grid2([-5.5, 5.5], [2.5, 9.5], 0.35, 0.35),
+  },
 };
 
 const VAULT_R = 1.1,
@@ -1696,6 +2149,10 @@ function buildFront(p: Place, sf: RB, sh: RB, gl: RB, sg: RB) {
     fc = C.ashlar;
     ftw = 1.2;
     fcol = lot ? new THREE.Color(lot.tint[0], lot.tint[1], lot.tint[2]) : stone.clone();
+  } else if (kind === 'casino') {
+    fc = C.panel;
+    ftw = 1.2;
+    fcol = new THREE.Color('#8e1c26');
   } else {
     fc = C.panel;
     ftw = 1.2;
@@ -1719,7 +2176,15 @@ function buildFront(p: Place, sf: RB, sh: RB, gl: RB, sg: RB) {
   sf.col(1).hr(-p.door, p.door, -0.02, 0.3, y0 + 0.016, true, C.brass, 0, 0);
   // window frames, glass, grilles
   const frame =
-    kind === 'apt' ? new THREE.Color('#ecebe6') : kind === 'bank' ? new THREE.Color('#1d3a2b') : kind === 'gun' ? new THREE.Color('#1e2226') : pc.clone().multiplyScalar(0.3);
+    kind === 'apt'
+      ? new THREE.Color('#ecebe6')
+      : kind === 'bank'
+        ? new THREE.Color('#1d3a2b')
+        : kind === 'gun'
+          ? new THREE.Color('#1e2226')
+          : kind === 'casino'
+            ? new THREE.Color('#b8902e')
+            : pc.clone().multiplyScalar(0.3);
   for (const h of win) {
     gl.vr(h.u0, 0.12, h.u1, 0.12, h.y0, h.y1, 0, -1, C.white);
     sf.col(frame);
@@ -1754,12 +2219,20 @@ function buildFront(p: Place, sf: RB, sh: RB, gl: RB, sg: RB) {
   }
   // sign board
   if (kind !== 'apt') {
-    const big = kind === 'bank';
+    const big = kind === 'bank' || kind === 'casino';
     const sw = big ? 9.6 : 6.4,
       ya = y0 + (big ? 3.15 : 3.2),
       yb = y0 + (big ? 4.3 : 4.05);
     sf.col('#262626').box(-sw / 2 - 0.05, sw / 2 + 0.05, -0.12, 0, ya - 0.05, yb + 0.05, C.black, { d1: false });
     sg.col(1).vr(-sw / 2, -0.122, sw / 2, -0.122, ya, yb, 0, -1, signCell(p));
+    if (kind === 'casino') {
+      // marquee bulbs above and below the sign board (shell material: they glow day and night)
+      for (const [a, b] of [
+        [yb + 0.05, yb + 0.2],
+        [ya - 0.2, ya - 0.05],
+      ])
+        sh.col(1).vr(-sw / 2 - 0.05, -0.125, sw / 2 + 0.05, -0.125, a, b, 0, -1, C.bulbs, { tw: 0.6, th: 0.6, loc: true });
+    }
   }
   // awning
   if (kind === 'shop' || kind === 'tabac' || kind === 'bijou') {
@@ -1792,6 +2265,27 @@ function buildFront(p: Place, sf: RB, sh: RB, gl: RB, sg: RB) {
     sf.box(-p.door - 0.4, p.door + 0.4, -0.18, 0, y0 + 2.8, y0 + 3.0, C.ashlar, { t: 1.2, d1: false });
     sf.col('#8c9297').box(4.0, 5.2, -0.08, 0, y0 + 0.75, y0 + 2.25, C.steel, { d1: false, d0: false });
     sf.col(1).vr(4.0, -0.081, 5.2, -0.081, y0 + 0.75, y0 + 2.25, 0, -1, C.atm);
+  }
+  if (kind === 'casino') {
+    // canopy over the door: dark red top, bulbs underneath and around the edge
+    const ua = -2.4,
+      ub = 2.4,
+      dA = -1.6,
+      ya = y0 + 2.7,
+      yb = y0 + 2.9;
+    sf.col('#5a0c14').hr(ua, ub, dA, 0, yb, true, C.panel, 1.2, 1.2);
+    sh.col(1).hr(ua, ub, dA, 0, ya, false, C.bulbs, 0.6, 0.6, true);
+    sh.vr(ua, dA, ub, dA, ya, yb, 0, -1, C.bulbs, { tw: 0.6, th: 0.6, loc: true });
+    sh.vr(ua, dA, ua, 0, ya, yb, -1, 0, C.bulbs, { tw: 0.6, th: 0.6, loc: true });
+    sh.vr(ub, dA, ub, 0, ya, yb, 1, 0, C.bulbs, { tw: 0.6, th: 0.6, loc: true });
+    // two blade signs "CASINO" at the corners, lit on both faces
+    for (const s of [-1, 1]) {
+      const u = s * 7.25;
+      sf.col('#1a1a1a').box(u - 0.03, u + 0.03, -1.35, 0, y0 + 4.42, y0 + 4.48, C.black, { d1: false });
+      sf.col('#2a0a10').box(u - 0.035, u + 0.035, -1.33, -0.17, y0 + 2.82, y0 + 4.43, C.black, { t: 0 });
+      sh.col(1).vr(u + 0.037, -0.2, u + 0.037, -1.3, y0 + 2.85, y0 + 4.4, 1, 0, C.casNeon);
+      sh.vr(u - 0.037, -0.2, u - 0.037, -1.3, y0 + 2.85, y0 + 4.4, -1, 0, C.casNeon);
+    }
   }
   if (kind === 'apt') {
     const green = '#1f4a35';
@@ -1927,9 +2421,12 @@ function furnish(p: Place): Furnished {
     case 'bank':
       furnBank(r, g);
       break;
+    case 'casino':
+      furnCasino(r, g);
+      break;
   }
   // entrance mat
-  if (p.kind !== 'apt' && p.kind !== 'bank') r.col('#4a4a4a').hr(-0.9, 0.9, 0.35, 1.3, y0 + 0.025, true, C.black);
+  if (p.kind !== 'apt' && p.kind !== 'bank' && p.kind !== 'casino') r.col('#4a4a4a').hr(-0.9, 0.9, 0.35, 1.3, y0 + 0.025, true, C.black);
   const out = { b: r.b, glass: g.b, solids: r.solids };
   FURN.set(p.i, out);
   return out;
@@ -2105,14 +2602,12 @@ function furnApt(r: RB) {
     r.col('#222222').box(u - 0.01, u + 0.01, d - 0.01, d + 0.01, y0 + 2.62, y0 + p.H, C.black, { t: 0 });
     r.col(1).box(u - 0.22, u + 0.22, d - 0.22, d + 0.22, y0 + 2.4, y0 + 2.62, C.shade, { t: 0, bottom: true });
   }
-  // paintings, plant, street door leaf (open against the front wall)
+  // paintings, plant (the street door is its own mesh, see aptDoorGeometry)
   r.col(1).vr(-3.985, 0.9, -3.985, 2.2, y0 + 1.4, y0 + 2.3, 1, 0, C.painting);
   r.col(1).vr(3.985, 3.5, 3.985, 4.8, y0 + 1.35, y0 + 2.15, -1, 0, C.painting);
   r.col('#7b4a2c').box(-3.85, -3.45, 0.5, 0.9, y0, y0 + 0.4, C.wood, { t: 0 });
   r.col('#3f7a3a').box(-3.95, -3.35, 0.4, 1.0, y0 + 0.4, y0 + 1.15, C.fabric, { t: 0.5 });
   r.solid(-3.95, -3.35, 0.4, 1.0, -1, y0 + 1.15);
-  r.col('#1f4a35').box(p.door, p.door + 1.2, 0.3, 0.36, y0, y0 + DOOR_H - 0.02, C.white, { t: 0, d1: { c: C.doorPanel } });
-  r.solid(p.door, p.door + 1.2, 0.3, 0.36, -1, y0 + DOOR_H);
 }
 
 function furnBank(r: RB, g: RB) {
@@ -2179,6 +2674,167 @@ function furnBank(r: RB, g: RB) {
   r.col(1).vr(-5.985, 4.6, -5.985, 6.1, y0 + 1.6, y0 + 2.6, 1, 0, C.painting);
   // red carpet runner from the door
   r.col('#8a1c1c').hr(-0.8, 0.8, 0.35, 6.3, y0 + 0.02, true, C.carpet, 1, 1);
+}
+
+const CHIPS = ['#c62828', '#1565c0', '#2e7d32', '#f5f5f5', '#212121'];
+function chipStack(r: RB, u: number, d: number, y: number, n: number, k: number) {
+  for (let i = 0; i < n; i++) r.col(CHIPS[(k + (i >> 1)) % CHIPS.length]).box(u - 0.022, u + 0.022, d - 0.022, d + 0.022, y + i * 0.008, y + (i + 1) * 0.008, C.white, { t: 0 });
+}
+
+function furnCasino(r: RB, g: RB) {
+  const p = r.p,
+    y0 = p.y0,
+    H = p.H,
+    top = y0 + 0.9;
+  // Kept free: guard (-2.2, 2.2), the door path, players at d 4.1, croupiers at d 7.7, bar and cashier staff at d 12.9.
+  // ---- roulette u -5.2..-0.8, d 5..6.9 (wheel at the u- end, next to the zero of the layout)
+  r.col(1).box(-5.1, -0.9, 5.1, 6.8, y0, y0 + 0.78, C.darkWood, { top: false });
+  r.box(-5.2, -0.8, 5.0, 6.9, y0 + 0.78, top, C.darkWood, { top: false, bottom: true });
+  r.hr(-5.2, -0.8, 5.0, 6.9, top, true, C.felt, 1, 1);
+  r.hr(-1.0, -3.7, 5.25, 6.65, top + 0.004, true, C.layout); // reversed u: reads upright from the player side
+  r.box(-5.0, -3.8, 5.35, 6.55, top, top + 0.1, C.darkWood, { t: 0, top: { c: C.wheel } });
+  r.box(-4.43, -4.37, 5.92, 5.98, top + 0.1, top + 0.18, C.brass, { t: 0 });
+  chipStack(r, -1.9, 5.7, top + 0.004, 6, 0);
+  chipStack(r, -2.6, 6.2, top + 0.004, 4, 1);
+  chipStack(r, -3.3, 5.55, top + 0.004, 8, 3);
+  r.solid(-5.2, -0.8, 5.0, 6.9, -1, top + 0.1);
+  // ---- blackjack u 0.8..5.2, d 5..6.9
+  r.col(1).box(0.9, 5.1, 5.1, 6.8, y0, y0 + 0.78, C.darkWood, { top: false });
+  r.box(0.8, 5.2, 5.0, 6.9, y0 + 0.78, top, C.darkWood, { top: false, bottom: true });
+  r.hr(5.2, 0.8, 5.0, 6.9, top, true, C.bjTable); // reversed u: reads upright from the player side
+  r.col('#1b1b1b').box(2.55, 3.45, 6.62, 6.82, top, top + 0.05, C.black, { t: 0 });
+  for (let k = 0; k < 8; k++) chipStack(r, 2.62 + k * 0.108, 6.72, top + 0.05, 2, k);
+  r.col('#7a1018').box(1.25, 1.55, 6.45, 6.75, top, top + 0.12, C.fabric, { t: 0 });
+  r.col(1).box(1.28, 1.52, 6.4, 6.45, top + 0.02, top + 0.1, C.white, { t: 0 });
+  chipStack(r, 2.2, 5.5, top, 5, 2);
+  chipStack(r, 3.9, 5.45, top, 3, 4);
+  r.solid(0.8, 5.2, 5.0, 6.9, -1, top + 0.12);
+  // ---- slot machines against both side walls (the right row stops before the cashier cage)
+  let n = 0;
+  for (const d of SLOT_D)
+    for (const s of [-1, 1]) {
+      if (s > 0 && d >= 8) continue;
+      const wall = s * 8,
+        lo = (a: number, b: number): [number, number] => (a < b ? [a, b] : [b, a]);
+      const da = d - 0.42,
+        db = d + 0.42;
+      const cab = n++ % 2 ? '#1c1c22' : '#8e1a22';
+      const [l0, l1] = lo(wall, s * 7.2),
+        [k0, k1] = lo(wall, s * 7.12),
+        [u0, u1] = lo(wall, s * 7.3),
+        [t0, t1] = lo(wall, s * 7.25);
+      r.col(cab).box(l0, l1, da, db, y0, y0 + 0.95, C.panel, { t: 0 });
+      r.col('#2a2a2a').box(k0, k1, da, db, y0 + 0.95, y0 + 1.02, C.black, { t: 0 });
+      for (const [o, c] of [
+        [-0.18, '#ff3030'],
+        [0, '#ffd23a'],
+        [0.18, '#3aff6a'],
+      ] as [number, string][]) {
+        const [b0, b1] = lo(s * 7.15, s * 7.2);
+        r.col(c).box(b0, b1, d + o - 0.05, d + o + 0.05, y0 + 1.02, y0 + 1.04, C.light, { t: 0 });
+      }
+      r.col(cab, 1.25).box(u0, u1, da, db, y0 + 1.02, y0 + 1.95, C.panel, { t: 0 });
+      r.col(1).vr(s * 7.296, d - 0.3, s * 7.296, d + 0.3, y0 + 1.12, y0 + 1.78, -s, 0, C.reels);
+      r.col('#c9a24a').box(t0, t1, da, db, y0 + 1.95, y0 + 2.25, C.brass, { t: 0 });
+      r.col(1).vr(s * 7.246, da + 0.04, s * 7.246, db - 0.04, y0 + 1.98, y0 + 2.22, -s, 0, C.bulbs, { tw: 0.24, th: 0.24, loc: true });
+      // lever on the side of the cabinet
+      const lu = s * 7.42;
+      r.col(1).box(lu - 0.015, lu + 0.015, db, db + 0.04, y0 + 1.05, y0 + 1.55, C.steel, { t: 0 });
+      r.col('#d01818').box(lu - 0.035, lu + 0.035, db - 0.005, db + 0.065, y0 + 1.55, y0 + 1.62, C.white, { t: 0 });
+      r.solid(l0, l1, da, db, -1, y0 + 2.25, Mat.Metal);
+    }
+  // paintings above the slots
+  r.col(1).vr(-7.985, 4.2, -7.985, 5.6, y0 + 2.5, y0 + 3.4, 1, 0, C.painting);
+  r.vr(-7.985, 7.0, -7.985, 8.4, y0 + 2.5, y0 + 3.4, 1, 0, C.painting);
+  r.vr(7.985, 4.6, 7.985, 6.0, y0 + 2.5, y0 + 3.4, -1, 0, C.painting);
+  // ---- bar (back left): counter, back bar with lit bottles, stools on the hall side
+  r.col(1).box(-7.7, -2.6, 11.6, 12.3, y0, y0 + 1.05, C.darkWood, { d0: { c: C.wainscot, tw: 1, th: 1.05 } });
+  r.col('#e8e4dc').box(-7.75, -2.55, 11.5, 12.35, y0 + 1.05, y0 + 1.1, C.marble, { t: 1, bottom: true });
+  r.solid(-7.75, -2.55, 11.5, 12.35, -1, y0 + 1.1);
+  r.col(1).box(-7.7, -2.6, 13.65, 14, y0, y0 + 2.6, C.darkWood);
+  r.vr(-7.5, 13.648, -2.8, 13.648, y0 + 1.0, y0 + 2.5, 0, -1, C.bottles, { tw: 1.6, th: 1.5, loc: true });
+  r.solid(-7.7, -2.6, 13.65, 14, -1, y0 + 2.6);
+  for (const u of [-7.0, -5.8, -4.6, -3.4]) {
+    r.col(1).box(u - 0.17, u + 0.17, 10.93, 11.27, y0, y0 + 0.03, C.brass, { t: 0 });
+    r.box(u - 0.025, u + 0.025, 11.075, 11.125, y0 + 0.03, y0 + 0.72, C.brass, { t: 0 });
+    r.col('#8e1a22').box(u - 0.2, u + 0.2, 10.9, 11.3, y0 + 0.72, y0 + 0.8, C.fabric, { t: 0.5, bottom: true });
+  }
+  // ---- cashier cage (back right): counter with glass and brass bars, cash cabinet behind
+  r.col(1).box(2.6, 7.7, 11.6, 12.3, y0, y0 + 1.1, C.darkWood, { d0: { c: C.wainscot, tw: 1, th: 1.1 } });
+  r.col('#e8e4dc').box(2.55, 7.75, 11.55, 12.35, y0 + 1.1, y0 + 1.16, C.marble, { t: 1 });
+  g.vr(2.6, 11.95, 7.7, 11.95, y0 + 1.16, y0 + 2.4, 0, -1, C.white);
+  for (let i = 0; i <= 6; i++) {
+    const u = Math.min(7.675, Math.max(2.625, 2.6 + (5.1 * i) / 6));
+    r.col(1).box(u - 0.025, u + 0.025, 11.92, 11.98, y0 + 1.16, y0 + 2.4, C.brass, { t: 0 });
+  }
+  r.col(1).box(2.6, 7.7, 11.9, 12.0, y0 + 2.4, y0 + 2.46, C.brass, { t: 0, bottom: true });
+  r.solid(2.6, 7.7, 11.6, 12.3, -1, y0 + 1.16, Mat.Wood);
+  r.solid(2.6, 7.7, 11.6, 12.3, y0 + 1.16, y0 + 2.46, Mat.Glass);
+  r.col('#8a9096').box(3, 7.4, 13.6, 14, y0, y0 + 2.2, C.steel, { d0: { c: C.cash, tw: 1, th: 0.55 } });
+  r.solid(3, 7.4, 13.6, 14, -1, y0 + 2.2, Mat.Metal);
+  // ---- glass doors held open against the room side of the doorway
+  for (const s of [-1, 1]) {
+    const u = s * 1.24;
+    r.col(1);
+    r.box(u - 0.03, u + 0.03, 0.32, 0.38, y0, y0 + 2.45, C.brass, { t: 0 });
+    r.box(u - 0.03, u + 0.03, 1.44, 1.5, y0, y0 + 2.45, C.brass, { t: 0 });
+    r.box(u - 0.03, u + 0.03, 0.38, 1.44, y0, y0 + 0.12, C.brass, { t: 0 });
+    r.box(u - 0.03, u + 0.03, 0.38, 1.44, y0 + 2.35, y0 + 2.45, C.brass, { t: 0 });
+    r.box(u - s * 0.08 - 0.015, u - s * 0.08 + 0.015, 0.6, 1.3, y0 + 1.0, y0 + 1.04, C.brass, { t: 0 });
+    g.vr(u, 0.38, u, 1.44, y0 + 0.12, y0 + 2.35, 1, 0, C.white);
+    r.solid(u - 0.03, u + 0.03, 0.32, 1.5, -1, y0 + 2.45, Mat.Glass);
+  }
+  // ---- crystal chandeliers
+  for (const [u, d] of [
+    [-3, 6],
+    [3, 6],
+    [0, 10],
+    [0, 2.8],
+  ]) {
+    r.col(1).box(u - 0.012, u + 0.012, d - 0.012, d + 0.012, y0 + H - 0.45, y0 + H, C.brass, { t: 0 });
+    for (const [w, a, b] of [
+      [0.5, H - 0.55, H - 0.45],
+      [0.4, H - 0.85, H - 0.55],
+      [0.2, H - 1.05, H - 0.85],
+    ])
+      r.box(u - w, u + w, d - w, d + w, y0 + a, y0 + b, C.crystal, { t: 0, bottom: true });
+    r.box(u - 0.53, u + 0.53, d - 0.53, d + 0.53, y0 + H - 0.47, y0 + H - 0.43, C.brass, { t: 0 });
+  }
+  // ---- potted palms by the windows, red runner from the door
+  for (const s of [-1, 1]) {
+    const u = s * 6.8,
+      d = 1.2;
+    r.col('#7b4a2c').box(u - 0.25, u + 0.25, d - 0.25, d + 0.25, y0, y0 + 0.5, C.wood, { t: 0 });
+    r.col('#5a3a22').box(u - 0.05, u + 0.05, d - 0.05, d + 0.05, y0 + 0.5, y0 + 1.4, C.wood, { t: 0 });
+    r.col('#2f6b34').box(u - 0.5, u + 0.5, d - 0.5, d + 0.5, y0 + 1.3, y0 + 1.6, C.fabric, { t: 0.5, bottom: true });
+    r.col('#3f7a3a').box(u - 0.32, u + 0.32, d - 0.32, d + 0.32, y0 + 1.6, y0 + 1.9, C.fabric, { t: 0.5 });
+    r.solid(u - 0.3, u + 0.3, d - 0.3, d + 0.3, -1, y0 + 1.2);
+  }
+  r.col('#8a1c1c').hr(-1, 1, 0.35, 4.0, y0 + 0.02, true, C.carpet, 1, 1);
+}
+
+/** Apartment street door leaf in its hinge frame: x along U from the hinge (u = +door; the leaf spans -x), z along F from
+ *  the room face of the front wall (d = 0.3), y absolute. Rotating about +y swings it into the room. */
+function aptDoorGeometry(p: Place): THREE.BufferGeometry {
+  const b = new GeoBuf(256);
+  const L = 2 * p.door - 0.01,
+    y0 = p.y0,
+    hx = -L + 0.1,
+    hy = y0 + 1.0;
+  b.color(0.16, 0.38, 0.27); // Parisian green
+  abox(b, -L, 0, y0, y0 + DOOR_H - 0.02, 0.004, 0.06, C.doorPanel);
+  b.color(0.8, 0.66, 0.34);
+  // escutcheons and lever handles on both faces (levers point towards the hinge)
+  abox(b, hx - 0.025, hx + 0.025, hy - 0.12, hy + 0.06, -0.008, 0.004, C.brass);
+  abox(b, hx - 0.025, hx + 0.025, hy - 0.12, hy + 0.06, 0.06, 0.072, C.brass);
+  abox(b, hx - 0.012, hx + 0.012, hy - 0.012, hy + 0.012, -0.06, -0.008, C.brass);
+  abox(b, hx - 0.012, hx + 0.13, hy - 0.012, hy + 0.012, -0.075, -0.05, C.brass);
+  abox(b, hx - 0.012, hx + 0.012, hy - 0.012, hy + 0.012, 0.072, 0.12, C.brass);
+  abox(b, hx - 0.012, hx + 0.13, hy - 0.012, hy + 0.012, 0.11, 0.135, C.brass);
+  // kick plate and letter slot on the street face
+  abox(b, -L + 0.06, -0.06, y0 + 0.02, y0 + 0.2, -0.006, 0.004, C.brass);
+  abox(b, -L / 2 - 0.15, -L / 2 + 0.15, y0 + 1.25, y0 + 1.3, -0.008, 0.004, C.brass);
+  return b.toGeometry();
 }
 
 function vaultDoorGeometry(p: Place): THREE.BufferGeometry {
@@ -2279,6 +2935,9 @@ function area2(pts: P2[]) {
   return a / 2;
 }
 
+/** place index → collider of the apartment street door leaf (switched off while it is open) */
+const DOOR_COL = new Map<number, number>();
+
 /** Solid prisms of a lot that holds a place: building around the room, front wall with door and windows, furniture. */
 export function addPlaceColliders(p: Place, poly: P2[], top: number) {
   const { W, D, H, y0 } = p,
@@ -2319,6 +2978,8 @@ export function addPlaceColliders(p: Place, poly: P2[], top: number) {
       box(s.a, s.b, 0, 0.3, h.y1, yt, Mat.Stone);
     }
   }
+  // apartment street door leaf (closed at start; setDoor switches it off while open)
+  if (p.kind === 'apt') DOOR_COL.set(p.i, box(-p.door, p.door, 0.26, 0.36, -1, y0 + DOOR_H, Mat.Wood));
   // bank vault wall: open gap u0..u1 (the door has no collider), lintel above the round opening
   if (p.vault) {
     const v = p.vault;
@@ -2343,7 +3004,7 @@ function roomMaterial(map: THREE.Texture, fill: number, amb: number, direct: num
         `#include <emissivemap_fragment>
         totalEmissiveRadiance += diffuseColor.rgb * uFill * vec3(1.0, 0.93, 0.82);
         #ifdef USE_MAP
-        if (vMapUv.y < 0.125) totalEmissiveRadiance += diffuseColor.rgb * uGlow * smoothstep(0.3, 0.6, max(diffuseColor.r, max(diffuseColor.g, diffuseColor.b)));
+        if (vMapUv.y < 0.25) totalEmissiveRadiance += diffuseColor.rgb * uGlow * smoothstep(0.3, 0.6, max(diffuseColor.r, max(diffuseColor.g, diffuseColor.b)));
         #endif`,
       )
       .replace(
@@ -2414,6 +3075,7 @@ export function buildInteriors(mats: CityMats): Interiors {
     sgB = new GeoBuf(256);
   const rooms: { g: THREE.Group; x: number; z: number }[] = [];
   const vaults = new Map<number, { mesh: THREE.Mesh; base: THREE.Matrix4; k: number }>();
+  const doors = new Map<number, { mesh: THREE.Mesh; base: THREE.Matrix4; k: number }>();
 
   for (const p of places) {
     buildFront(p, new RB(p, sfB), new RB(p, shB), new RB(p, glB), new RB(p, sgB));
@@ -2436,6 +3098,21 @@ export function buildInteriors(mats: CityMats): Interiors {
       mesh.matrixWorldNeedsUpdate = true;
       g.add(mesh);
       vaults.set(p.i, { mesh, base, k: 0 });
+    }
+    if (p.kind === 'apt') {
+      // street door: seen from the street too, so it lives in the always-visible group
+      const mesh = new THREE.Mesh(aptDoorGeometry(p), inMat);
+      mesh.name = 'apt-door';
+      mesh.castShadow = mesh.receiveShadow = false;
+      mesh.matrixAutoUpdate = false;
+      const [hx, hz] = toWorld(p, p.door, 0.3);
+      const base = new THREE.Matrix4()
+        .makeTranslation(hx, 0, hz)
+        .multiply(new THREE.Matrix4().makeBasis(new THREE.Vector3(p.ux, 0, p.uz), new THREE.Vector3(0, 1, 0), new THREE.Vector3(p.fx, 0, p.fz)));
+      mesh.matrix.copy(base);
+      mesh.matrixWorldNeedsUpdate = true;
+      group.add(mesh);
+      doors.set(p.i, { mesh, base, k: 0 });
     }
     const c = placeCenter(p);
     g.visible = false;
@@ -2466,6 +3143,17 @@ export function buildInteriors(mats: CityMats): Interiors {
       v.k = k;
       v.mesh.matrix.copy(v.base).multiply(rot.makeRotationY(k * 1.75));
       v.mesh.matrixWorldNeedsUpdate = true;
+    },
+    setDoor(place: number, open01: number) {
+      const v = doors.get(place);
+      if (!v) return;
+      const k = Math.max(0, Math.min(1, open01));
+      if (Math.abs(k - v.k) < 1e-4) return;
+      v.k = k;
+      v.mesh.matrix.copy(v.base).multiply(rot.makeRotationY(k * 1.62));
+      v.mesh.matrixWorldNeedsUpdate = true;
+      const id = DOOR_COL.get(place);
+      if (id !== undefined) setColliderOn(id, k < 0.05);
     },
   };
 }

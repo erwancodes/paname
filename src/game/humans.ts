@@ -5,10 +5,15 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { groundY } from '../world/layout';
 import { pushCircle } from '../world/colliders';
-import { Rng, clamp, damp } from '../util';
+import { Rng, clamp, damp, lerp } from '../util';
 
 export const HIP_H = 0.97;
-export type WeaponKind = 0 | 1 | 2 | 3 | 4; // none, pistol, smg, shotgun, rocket
+// none, pistol, smg, shotgun, rocket, bat, assault rifle, sniper, grenade, molotov
+export type WeaponKind = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+/** Number of weapon kinds with a hand-held mesh (kinds 1..GUN_KINDS). */
+const GUN_KINDS = 9;
+/** Two-handed long guns (support hand on the fore-grip when aiming). */
+export const twoHanded = (k: number) => k === 2 || k === 3 || k === 4 || k === 6 || k === 7;
 
 export interface Look {
   skin: THREE.Color;
@@ -55,6 +60,34 @@ export function copLook(rng: Rng): Look {
   return l;
 }
 
+/** Uniforms on top of a random look (synced in 3 bits). */
+export const OUTFIT = { none: 0, kid: 1, medic: 2, fire: 3, swat: 4 } as const;
+export function outfitLook(l: Look, outfit: number): Look {
+  const set = (c: THREE.Color, hex: number) => c.setHex(hex).convertSRGBToLinear();
+  if (outfit === OUTFIT.kid) {
+    l.height = 0.6;
+    l.build *= 0.82;
+  } else if (outfit === OUTFIT.medic) {
+    set(l.shirt, 0xf2f2f0);
+    set(l.pants, 0x1c6b3e);
+    set(l.shoes, 0x111111);
+    l.longSleeve = false;
+  } else if (outfit === OUTFIT.fire) {
+    set(l.shirt, 0x1b2233);
+    set(l.pants, 0x1b2233);
+    set(l.shoes, 0x0a0a0a);
+    l.longSleeve = true;
+  } else if (outfit === OUTFIT.swat) {
+    set(l.shirt, 0x101114);
+    set(l.pants, 0x15171a);
+    set(l.shoes, 0x050505);
+    l.longSleeve = true;
+    l.build = Math.max(l.build, 1.08);
+    if (l.hairStyle === 2) l.hairStyle = 1;
+  }
+  return l;
+}
+
 export class Human {
   index = -1;
   x = 0;
@@ -70,6 +103,8 @@ export class Human {
   punch = 0;
   cower = 0;
   sit = false;
+  /** seated off-road (bench, café chair): hands on the lap rather than on a wheel */
+  rest = false;
   visible = true;
   dead = false;
   deadTime = 0;
@@ -191,8 +226,8 @@ function hairLongGeo() {
   return mg([cap, back]);
 }
 
-// gun meshes modelled along +Z, grip at origin
-function gunGeo(kind: WeaponKind) {
+// gun meshes modelled along +Z, grip at origin (also used for thrown grenades / bottles in flight)
+export function gunGeo(kind: WeaponKind) {
   const dark = 0x1a1a1c;
   if (kind === 1) return mg([box(0.035, 0.1, 0.04, 0, -0.04, 0), box(0.03, 0.035, 0.18, 0, 0.02, 0.05)], dark);
   if (kind === 2)
@@ -214,6 +249,82 @@ function gunGeo(kind: WeaponKind) {
     w.rotateX(Math.PI / 2);
     w.translate(0, 0.07, 0.8);
     return mg([paint(t, 0x3a4a2a), paint(w, 0x4a5a38), box(0.04, 0.12, 0.05, 0, -0.03, 0)], dark);
+  }
+  if (kind === 5) {
+    // baseball bat: handle in the fist, barrel along +Z
+    const handle = cyl(0.018, 0.016, 0.32, 8, 0);
+    handle.rotateX(Math.PI / 2);
+    handle.translate(0, 0, 0.08);
+    const barrel = cyl(0.036, 0.02, 0.5, 10, 0);
+    barrel.rotateX(Math.PI / 2);
+    barrel.translate(0, 0, 0.48);
+    const knob = cyl(0.026, 0.026, 0.02, 8, 0);
+    knob.rotateX(Math.PI / 2);
+    knob.translate(0, 0, -0.08);
+    return mg([paint(handle, 0x6a4424), paint(barrel, 0xb08250), paint(knob, 0x3a2414), paint(box(0.04, 0.04, 0.1, 0, 0, 0.0), 0x1a1a1a)]);
+  }
+  if (kind === 6) {
+    // assault rifle: receiver, curved-ish magazine, stock, barrel with hand guard
+    const b = cyl(0.012, 0.012, 0.3, 6, 0);
+    b.rotateX(Math.PI / 2);
+    b.translate(0, 0.035, 0.55);
+    const mag = box(0.03, 0.15, 0.05, 0, -0.07, 0.16);
+    mag.rotateX(-0.25);
+    return mg(
+      [
+        box(0.04, 0.11, 0.05, 0, -0.04, 0),
+        box(0.05, 0.07, 0.42, 0, 0.03, 0.12),
+        paint(box(0.055, 0.06, 0.22, 0, 0.025, 0.36), 0x3a3428),
+        mag,
+        paint(box(0.045, 0.09, 0.24, 0, 0.0, -0.2), 0x2c2a26),
+        box(0.012, 0.04, 0.02, 0, 0.08, 0.3),
+        b,
+      ],
+      dark,
+    );
+  }
+  if (kind === 7) {
+    // bolt-action sniper: long barrel, scope, wooden stock
+    const b = cyl(0.014, 0.017, 0.7, 8, 0);
+    b.rotateX(Math.PI / 2);
+    b.translate(0, 0.035, 0.62);
+    const sc = cyl(0.024, 0.024, 0.3, 10, 0);
+    sc.rotateX(Math.PI / 2);
+    sc.translate(0, 0.105, 0.12);
+    const lens = cyl(0.032, 0.026, 0.06, 10, 0);
+    lens.rotateX(Math.PI / 2);
+    lens.translate(0, 0.105, 0.29);
+    return mg(
+      [
+        box(0.04, 0.1, 0.05, 0, -0.035, 0),
+        box(0.05, 0.065, 0.34, 0, 0.03, 0.1),
+        paint(box(0.055, 0.07, 0.4, 0, 0.0, 0.32), 0x5a3a20),
+        paint(box(0.05, 0.11, 0.3, 0, -0.01, -0.22), 0x5a3a20),
+        box(0.02, 0.05, 0.03, 0, 0.075, 0.05),
+        box(0.02, 0.05, 0.03, 0, 0.075, 0.2),
+        b,
+        sc,
+        lens,
+      ],
+      dark,
+    );
+  }
+  if (kind === 8) {
+    // grenade: green body, spoon lever and pin ring
+    return mg([paint(sph(0.045, 10, 8, 0, 0, 0.02, 1, 1, 1.2), 0x3c4a28), paint(box(0.014, 0.06, 0.03, 0, 0.04, 0.0), 0x8a8a80), paint(cyl(0.02, 0.02, 0.03, 8, 0.05), 0x5a5a52)]);
+  }
+  if (kind === 9) {
+    // glass bottle with a rag in the neck
+    const body = cyl(0.04, 0.04, 0.17, 10, 0);
+    body.rotateX(Math.PI / 2);
+    body.translate(0, 0, 0.03);
+    const neck = cyl(0.016, 0.034, 0.09, 8, 0);
+    neck.rotateX(Math.PI / 2);
+    neck.translate(0, 0, 0.16);
+    const rag = cyl(0.02, 0.012, 0.07, 6, 0);
+    rag.rotateX(Math.PI / 2 + 0.4);
+    rag.translate(0, 0.012, 0.22);
+    return mg([paint(body, 0x2f6b3a), paint(neck, 0x2f6b3a), paint(rag, 0xd8cdb0)]);
   }
   return new THREE.BufferGeometry();
 }
@@ -277,8 +388,9 @@ export class HumanRenderer {
       this.group.add(m);
     }
     const gunMat = new THREE.MeshStandardMaterial({ roughness: 0.4, metalness: 0.6, vertexColors: true });
-    for (const k of [1, 2, 3, 4] as WeaponKind[]) {
-      const m = new THREE.InstancedMesh(gunGeo(k), gunMat, max);
+    const propMat = new THREE.MeshStandardMaterial({ roughness: 0.55, metalness: 0.05, vertexColors: true }); // bat, grenade, bottle
+    for (let k = 1; k <= GUN_KINDS; k++) {
+      const m = new THREE.InstancedMesh(gunGeo(k as WeaponKind), k === 5 || k === 8 || k === 9 ? propMat : gunMat, max);
       m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       m.frustumCulled = false;
       m.castShadow = true;
@@ -325,7 +437,7 @@ export class HumanRenderer {
         const run = h.speed > 3;
         const step = run ? 1.05 : 0.72;
         h.phase += (dt * h.speed * Math.PI) / step;
-        h.punch = Math.max(0, h.punch - dt * 3.2);
+        h.punch = Math.max(0, h.punch - dt * (h.weapon === 5 ? 2.4 : h.weapon >= 8 ? 2.8 : 3.2));
         h.recoil = Math.max(0, h.recoil - dt * 9);
       }
     }
@@ -412,7 +524,7 @@ export class HumanRenderer {
   render() {
     const [Mroot, Mpel, Mtor, Mhead, MuL, MuR, MfL, MfR, MhL, MhR, MtL, MtR, MsL, MsR, MfoL, MfoR, Mgun] = this.M;
     for (const m of this.meshes) m.count = this.hi * (this.defs[this.meshes.indexOf(m)].per);
-    for (const g of this.guns) g.count = this.hi;
+    let used = 0; // bitmask of weapon meshes in use this frame (unused kinds cost no draw call)
     for (let i = 0; i < this.hi; i++) {
       const h = this.slots[i];
       if (!h) continue;
@@ -443,7 +555,9 @@ export class HumanRenderer {
         headP = 0,
         twist = 0,
         footL = 0,
-        footR = 0;
+        footR = 0,
+        tilt = Math.PI / 2, // angle of the held item relative to the hand (PI/2 = along the forearm)
+        hideItem = false;
       if (h.dead) {
         const k = h.sprawl;
         const s = h.seed;
@@ -462,10 +576,10 @@ export class HumanRenderer {
       } else if (h.sit) {
         hipL = hipR = -1.45;
         kneeL = kneeR = 1.35;
-        shL = shR = -0.75;
-        elL = elR = -0.55;
-        rollL = 0.1;
-        rollR = -0.1;
+        shL = shR = h.rest ? -0.3 : -0.75;
+        elL = elR = h.rest ? -1.05 : -0.55;
+        rollL = h.rest ? 0.18 : 0.1;
+        rollR = h.rest ? -0.18 : -0.1;
         footL = footR = 0.2;
       } else {
         const sp = h.speed;
@@ -506,9 +620,30 @@ export class HumanRenderer {
           bob -= 0.42 * c;
           lean = lean * (1 - c) + 0.6 * c;
         }
-        if (h.aim > 0) {
+        const wk = h.weapon;
+        if (wk === 5) tilt = 0.8; // bat carried forward-down
+        if (h.aim > 0 && wk === 5) {
+          // bat ready on the shoulder
           const a = h.aim;
-          const two = h.weapon >= 2;
+          shR = lerp(shR, -0.9, a);
+          elR = lerp(elR, -1.5, a);
+          rollR = lerp(rollR, -0.25, a);
+          twist = lerp(twist, -0.2, a);
+          tilt = lerp(tilt, 0.3, a);
+        } else if (h.aim > 0 && wk >= 8) {
+          // throwable cocked behind the head, free arm pointing at the target
+          const a = h.aim;
+          const p = h.aimPitch;
+          shR = lerp(shR, -2.4 - p * 0.5, a);
+          elR = lerp(elR, -1.8, a);
+          rollR = lerp(rollR, -0.3, a);
+          twist = lerp(twist, -0.35, a);
+          shL = lerp(shL, -1.3 - p, a);
+          elL = lerp(elL, -0.2, a);
+          headP = -p * 0.6 * a;
+        } else if (h.aim > 0) {
+          const a = h.aim;
+          const two = twoHanded(wk);
           const p = h.aimPitch + h.recoil * 0.25;
           const aimSh = -Math.PI / 2 - p + lean;
           shR = shR * (1 - a) + aimSh * a;
@@ -530,7 +665,60 @@ export class HumanRenderer {
             yawR = 0.35 * a;
           }
         }
-        if (h.punch > 0) {
+        if (h.punch > 0 && wk === 5) {
+          // big diagonal bat swing: wind-up over the shoulder -> strike -> follow-through
+          const u = 1 - h.punch;
+          const w = clamp(h.punch * 6, 0, 1);
+          let s: number, e: number, tw: number, yw: number, tl: number;
+          if (u < 0.3) {
+            const f = u / 0.3;
+            s = lerp(-0.6, -2.7, f);
+            e = lerp(-0.6, -1.0, f);
+            tw = lerp(0, -0.55, f);
+            yw = lerp(0, -0.2, f);
+            tl = lerp(0.8, 0.2, f);
+          } else if (u < 0.55) {
+            const f = (u - 0.3) / 0.25;
+            s = lerp(-2.7, -1.35, f);
+            e = lerp(-1.0, -0.15, f);
+            tw = lerp(-0.55, 0.5, f);
+            yw = lerp(-0.2, 0.35, f);
+            tl = lerp(0.2, 1.35, f);
+          } else {
+            const f = (u - 0.55) / 0.45;
+            s = lerp(-1.35, -0.5, f);
+            e = lerp(-0.15, -0.3, f);
+            tw = lerp(0.5, 0.6, f);
+            yw = lerp(0.35, 0.5, f);
+            tl = lerp(1.35, 1.45, f);
+          }
+          shR = lerp(shR, s, w);
+          elR = lerp(elR, e, w);
+          rollR = lerp(rollR, -0.1, w);
+          twist = lerp(twist, tw, w);
+          yawR = lerp(yawR, yw, w);
+          tilt = lerp(tilt, tl, w);
+        } else if (h.punch > 0 && wk >= 8) {
+          // overhand throw: cocked -> release -> follow-through
+          const u = 1 - h.punch;
+          const w = clamp(h.punch * 5, 0, 1);
+          let s: number, e: number, tw: number;
+          if (u < 0.35) {
+            const f = u / 0.35;
+            s = lerp(-2.4, -1.7, f);
+            e = lerp(-1.8, -0.25, f);
+            tw = lerp(-0.35, 0.35, f);
+          } else {
+            const f = (u - 0.35) / 0.65;
+            s = lerp(-1.7, -0.7, f);
+            e = lerp(-0.25, -0.3, f);
+            tw = lerp(0.35, 0.45, f);
+          }
+          shR = lerp(shR, s, w);
+          elR = lerp(elR, e, w);
+          twist = lerp(twist, tw, w);
+          hideItem = u > 0.3 && u < 0.85; // the item is in the air
+        } else if (h.punch > 0) {
           const k = Math.sin(h.punch * Math.PI);
           shR = shR * (1 - k) - 1.55 * k;
           elR = elR * (1 - k) - 0.1 * k;
@@ -588,13 +776,16 @@ export class HumanRenderer {
       ms[9].setMatrixAt(i * 2 + 1, MsR);
       ms[10].setMatrixAt(i * 2, MfoL);
       ms[10].setMatrixAt(i * 2 + 1, MfoR);
-      for (let k = 0; k < 4; k++) {
-        if (h.weapon === k + 1 && !h.dead) {
-          child(Mgun, MhR, 0, -0.1, 0.02, Math.PI / 2, 0, 0);
+      const held = h.dead || hideItem ? 0 : h.weapon;
+      for (let k = 0; k < GUN_KINDS; k++) {
+        if (held === k + 1) {
+          child(Mgun, MhR, 0, -0.1, 0.02, tilt, 0, 0);
           this.guns[k].setMatrixAt(i, Mgun);
+          used |= 1 << k;
         } else this.guns[k].setMatrixAt(i, ZERO);
       }
     }
+    for (let k = 0; k < GUN_KINDS; k++) this.guns[k].count = used & (1 << k) ? this.hi : 0;
     for (const m of this.meshes) m.instanceMatrix.needsUpdate = true;
     for (const g of this.guns) g.instanceMatrix.needsUpdate = true;
   }
@@ -606,7 +797,8 @@ export class HumanRenderer {
     const rx = -Math.cos(h.yaw),
       rz = Math.sin(h.yaw);
     const sc = h.look.height;
-    const reach = h.weapon === 4 ? 0.9 : h.weapon >= 2 ? 0.75 : 0.6;
+    const w = h.weapon;
+    const reach = w === 4 ? 0.9 : w === 6 || w === 7 ? 0.82 : twoHanded(w) ? 0.75 : 0.6;
     out.set(h.x + rx * 0.17 + fx * reach * Math.cos(h.aimPitch), h.y + 1.42 * sc + Math.sin(h.aimPitch) * reach, h.z + rz * 0.17 + fz * reach * Math.cos(h.aimPitch));
     return out;
   }
